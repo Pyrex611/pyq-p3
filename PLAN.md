@@ -588,6 +588,80 @@ here before moving on, even if you also wrote it up elsewhere.
 
 ## Active (Phase 3)
 
+- [ ] **OPEN, diagnosed 2026-11-23 — full week-plus audit: SL is fixed-
+  dollar (not fixed-%), so leveraged loss-on-SL varies wildly with
+  price level; no MAE (max adverse excursion) tracking exists live or
+  in backtest, which blocks safely tightening the stop.** Full writeup,
+  data, chart and staged recommendation in the audit doc:
+  `https://claude.ai/artifact/GkyHpZskHc6hGAwvm8tEeS`. Headline
+  numbers (backtest run #126, 162 trades, 15-day window): BTC median
+  win +3.30% vs median loss -14.78% (max -22.65%); ETH median win
+  +7.19% vs median loss -14.09% (max -57.02%). Root cause: `sl_delta()`
+  in `pyquant_signal_math.py` sets a fixed DOLLAR distance from entry,
+  so the same stop produces a bigger leveraged loss % as price drifts
+  lower (confirmed: BTC trade #20 at entry $80,813 lost -8.77% on SL;
+  trade #53 at entry $62,049, same $ delta, lost -34.80%). Staged fix:
+  (1) switch `sl_delta()` to fixed-percent/ATR-%-based, (2) add real
+  per-trade MAE tracking (backtest can compute this cheaply from its
+  existing bar-by-bar path; live can approximate from hourly OHLC
+  during the hold window) BEFORE touching stop distance, (3) once MAE
+  data exists, sweep candidate stop levels through the backtest and
+  measure the actual win-rate/expectancy trade-off empirically rather
+  than guessing a number. Not started.
+
+- [x] **FIXED 2026-11-23 — "Drawdown Risk" column was unleveraged while
+  "Return %" is leveraged ×10, a 10x scale mismatch** (owner report:
+  "a -15% trade can have drawdown of 2%" — confirmed exactly: trade
+  #41's real -17.64% SL loss has a raw (unleveraged) SL distance of
+  only -1.76%, ×10 leverage = -17.64%). Fixed in
+  `components/backtest/RunDetailModal.jsx`'s `tradeDrawdownPct()` —
+  now multiplies by the leverage constant, relabeled "Max Loss Risk
+  (SL, lev.)" with a tooltip clarifying it's still the static
+  theoretical max loss at entry (distance to SL), not a measured
+  in-trade excursion (see the MAE item above). Pushed `caf9a8b`.
+
+- [x] **CONFIRMED 2026-11-23 — BTC-only "active > shadow" asymmetry is
+  real, traced to the two independently-tuned optimizers' threshold
+  drift, not the manual-trigger mechanism.** Over 2026-11-18 15:00 →
+  2026-11-23 07:00 UTC: BTC active(p4_search)=7 fired vs
+  shadow(walkforward)=5; ETH active=9 vs shadow=11 — matches the
+  owner's observation exactly. `hourly_task(manual=True)` runs the
+  identical per-symbol loop for both symbols (no BTC-specific code
+  path), so this is `p4_search.py`/`walkforward.py`'s already-flagged
+  consolidation risk (Section 5/6 of CLAUDE.md) surfacing concretely:
+  their relative strictness per symbol isn't stable, it drifts night
+  to night. Same next-step as the earlier BTC/ETH frequency-gap entry
+  below: diff the two optimizers' threshold-selection logic directly.
+  Full writeup: the audit doc linked above.
+
+- [x] **CONFIRMED 2026-11-23 — live signals only ever show as Market
+  orders, for two separate reasons**: (1) `order_type` IS computed in
+  `generate_signal()` (Market when price has already passed the
+  predicted entry band, Limit when it hasn't) but `log_signal()` has
+  no `order_type` parameter — it's discarded before reaching
+  `pyquant_signals`, so the Signals page has no way to show anything
+  else; (2) `simulate_signal_entry()` (what actually runs under
+  `SIGNAL_ONLY_MODE`) fills every signal instantly at `entry_price`
+  regardless of the computed type — there's no modeling of a resting
+  limit order that might never fill. Recommended: persist
+  `order_type` first (cheap, no risk-parameter change); modeling real
+  limit-order wait/no-fill behavior is bigger and only worth doing if
+  persisted data shows Limit actually occurs often. Not started.
+
+- [x] **CONFIRMED 2026-11-23 — Dashboard Returns(%) `cumulative_pnl_pct`
+  is additive (`sum(pct_vals)`), not geometrically compounded** —
+  verified exactly against real data (7d: 20 trades × 1.388% avg =
+  27.76% ≈ the 27.77% shown; all: 32 × 2.193% = 70.18% exact match).
+  This is the technically correct choice TODAY, because
+  `SIGNAL_ONLY_MODE` sizes every trade off a flat placeholder balance
+  (~$3), not a real compounding wallet — under a flat/reset stake,
+  summing each trade's leveraged % return is the right total. Flagged
+  as a design choice to revisit (switch to `∏(1+r)−1`) the moment live
+  trading moves to real wallet-balance-based sizing, since the
+  backtest's own Total Return/Final Capital figures already compound
+  and would then no longer be comparable to this card's math. No code
+  change made — this needs an owner decision, not a unilateral flip.
+
 - [x] **FIXED 2026-11-14 — `_align_by_hour()` silently dropped same-
   hour, same-side trades.** Found while investigating the owner's
   "why is the live/backtest gap still so great" question using real
