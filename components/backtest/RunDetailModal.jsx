@@ -19,15 +19,33 @@ function formatHoldDuration(entryTs, exitTs) {
   }
 }
 
+// Mirrors pyquant_signal_math.LEVERAGE_DEFAULT (10) — see the matching
+// constant/comment in pages/index.js. "Drawdown Risk" below is meant to
+// be read side by side with "Return %" (pnl_pct), which IS leveraged
+// (outcome_pct() multiplies the raw price move by this), so this must
+// be leveraged too or the two columns silently live on different
+// scales — exactly the bug the owner caught 2026-11-23 ("a -15% trade
+// can have drawdown of 2%"): the raw (unleveraged) SL distance for a
+// real -17.64% loss (trade #41, 2026-11-16) is only -1.76% of entry
+// price; ×10 leverage is what actually produced the -17.64% outcome.
+const SYSTEM_LEVERAGE = 10;
+
 // Numeric form of the same calc as calculateTradeDrawdown() below, so the
 // sort control (2026-11-03) can rank trades by drawdown risk without
 // re-parsing the formatted "-X.XX%" string.
+//
+// NOTE: this is the STATIC distance from entry to the stop-loss price
+// at signal-generation time — i.e. the theoretical max loss this trade
+// was risking if SL got hit — not a measured max-adverse-excursion
+// during the trade's actual life (no bar-by-bar intratrade high/low is
+// persisted anywhere today, live or backtest, so a true per-trade MAE
+// isn't available to show here; see PLAN.md's 2026-11-23 entry).
 function tradeDrawdownPct(tr) {
   if (!tr.entry_price || !tr.sl_price) return null;
   try {
     const isBuy = (tr.side || "").toUpperCase().startsWith("B");
     const diff = isBuy ? tr.entry_price - tr.sl_price : tr.sl_price - tr.entry_price;
-    return Math.abs((diff / tr.entry_price) * 100);
+    return Math.abs((diff / tr.entry_price) * 100) * SYSTEM_LEVERAGE;
   } catch {
     return null;
   }
@@ -366,7 +384,7 @@ export default function RunDetailModal({ modal, onClose, bounds }) {
                       <option value="oldest">Oldest First</option>
                       <option value="return_desc">Return % (High → Low)</option>
                       <option value="return_asc">Return % (Low → High)</option>
-                      <option value="drawdown_desc">Drawdown Risk (High → Low)</option>
+                      <option value="drawdown_desc">Max Loss Risk (High → Low)</option>
                     </select>
                   </label>
                 </div>
@@ -391,7 +409,7 @@ export default function RunDetailModal({ modal, onClose, bounds }) {
                           <th>Entry Time</th>
                           <th>Exit Time</th>
                           <th>Duration</th>
-                          <th>Drawdown Risk</th>
+                          <th title="Leveraged % distance from entry to this trade's stop-loss price (what you'd have lost if SL was hit) — the theoretical max loss at entry, not a measured in-trade excursion.">Max Loss Risk (SL, lev.)</th>
                           <th>Return (%)</th>
                           <th>Exit Leg</th>
                           <th style={{ textAlign: "right" }}>Live Telemetry</th>
