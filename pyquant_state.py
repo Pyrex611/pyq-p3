@@ -1566,6 +1566,18 @@ def compute_live_performance(since: Optional[str] = None, limit: int = 500) -> d
         # it was (GET /api/dashboard's "Avg. Return (recent)" tile and
         # GET /api/compare both already read it; this is additive only).
         "cumulative_pnl_pct": sum(pct_vals) if pct_vals else None,
+        # 2026-11-25 — added alongside cumulative_pnl_pct (additive) for
+        # the Dashboard's new COMP toggle: geometric/compounded return,
+        # i.e. what the account would show if each trade's % return
+        # applied to the then-current balance rather than a flat/reset
+        # stake (prod(1+r) - 1). See the 2026-11-23 audit doc's Finding 3
+        # for why these two numbers are NOT the same thing and both are
+        # worth keeping — additive is what SIGNAL_ONLY_MODE's flat
+        # placeholder balance actually did; compounded is what the same
+        # sequence of returns would do under real wallet-balance sizing.
+        "compounded_pnl_pct": (
+            (math.prod(1.0 + p for p in pct_vals) - 1.0) if pct_vals else None
+        ),
         "pct_sample_size": len(pct_vals),
     }
 
@@ -1639,6 +1651,19 @@ def compute_comparison_buckets(run_id: Optional[int] = None, since: Optional[str
                 "trade_count": b["trade_count"],
                 "win_rate_pct": (b["wins"] / b["trade_count"] * 100.0) if b["trade_count"] else None,
                 "avg_pnl_pct": (sum(b["pct_vals"]) / len(b["pct_vals"])) if b["pct_vals"] else None,
+                # 2026-11-25 — added alongside avg_pnl_pct for the Compare
+                # page's Day-by-Day table: comparing two days (or live vs
+                # backtest for a day) by AVERAGE per-trade return hides
+                # trade-count differences entirely — a day with 1 trade at
+                # +20% and a day with 10 trades averaging +2% each show as
+                # "better"/"worse" by the wrong measure for a day-over-day
+                # comparison. This is the day's additive (sum, not
+                # geometric) cumulative return — same convention as
+                # compute_live_performance()'s cumulative_pnl_pct — which
+                # is what actually answers "how did this day do." avg_pnl_pct
+                # is left in place for any other caller that still wants a
+                # per-trade average.
+                "daily_return_pct": sum(b["pct_vals"]) if b["pct_vals"] else None,
                 "trades": b["trades"],
             }
         return out

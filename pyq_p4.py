@@ -1230,28 +1230,63 @@ def _check_signal_only_closes(symbol: str, bar_high: float, bar_low: float) -> N
 
         hit_price = None
         status = None
+        exit_leg = None
         if side == "BUY":
             if high_since >= tp:
-                hit_price, status = tp, "closed_tp"
+                hit_price, status, exit_leg = tp, "closed_tp", "TP"
             elif low_since <= sl:
-                hit_price, status = sl, "closed_sl"
+                hit_price, status, exit_leg = sl, "closed_sl", "SL"
         else:  # SELL
             if low_since <= tp:
-                hit_price, status = tp, "closed_tp"
+                hit_price, status, exit_leg = tp, "closed_tp", "TP"
             elif high_since >= sl:
-                hit_price, status = sl, "closed_sl"
+                hit_price, status, exit_leg = sl, "closed_sl", "SL"
+
+        # 2026-11-25 — walkforward's profit-target early exit, ported in.
+        # A full live-vs-backtest audit found this mechanism was entirely
+        # absent here: walkforward.py's paper_trade_day() checks SL/TP
+        # first (above), and ONLY IF NEITHER HAS HIT, closes early via
+        # MARKET once unrealized PnL (at the bar's best-so-far favorable
+        # price) crosses profit_target_threshold() — the same shared
+        # function already used by both optimizers. Without this, live
+        # positions ran to full TP/SL every time, never taking the
+        # smaller, earlier, far-more-frequent profit-target exits that
+        # dominate walkforward's own reported win distribution (see the
+        # 2026-11-23 audit doc's Finding 5 — BTC's ~3.3% median "TP" win
+        # is actually this mechanism, not a real TP-price hit).
+        qty = row.get("qty")
+        entry_capital = row.get("entry_capital")
+        if status is None and qty and entry_capital:
+            best_favorable = high_since if side == "BUY" else low_since
+            pnl_check = signal_math.compute_profit(side.capitalize(), entry, best_favorable, qty)
+            try:
+                threshold = signal_math.profit_target_threshold(symbol, qty, entry, LEVERAGE)
+            except Exception:
+                threshold = None
+            if threshold is not None and pnl_check >= threshold:
+                hit_price, status, exit_leg = best_favorable, "closed_tp", "MARKET"
 
         if status is None:
             continue
 
-        pnl_pct = signal_math.outcome_pct(side.capitalize(), entry, hit_price)
+        # Net of exit slippage + taker fee + funding (2026-11-25, same
+        # audit as above — SIGNAL_ONLY_MODE fills were previously
+        # completely frictionless, structurally overstating returns
+        # relative to walkforward's own net-of-friction numbers).
+        if qty and entry_capital:
+            pnl_pct = signal_math.net_outcome_pct(
+                side.capitalize(), entry, hit_price, exit_leg, qty, entry_capital,
+                opened_at=row.get("opened_at"), closed_at=datetime.now(timezone.utc).isoformat(),
+            )
+        else:
+            pnl_pct = signal_math.outcome_pct(side.capitalize(), entry, hit_price)
         try:
             state_store.update_signal_outcome(
                 row["id"], status, outcome_price=hit_price, realized_pnl_pct=pnl_pct,
             )
             logger.info(
-                f"[SIGNAL-ONLY] {symbol} signal #{row['id']} {status} @ {hit_price} "
-                f"({pnl_pct:+.2%}, DB-driven close-check)"
+                f"[SIGNAL-ONLY] {symbol} signal #{row['id']} {status} ({exit_leg}) @ {hit_price} "
+                f"({pnl_pct:+.2%}, net of fees/slippage/funding, DB-driven close-check)"
             )
         except Exception as e:
             logger.warning(f"_check_signal_only_closes ({symbol}): update_signal_outcome failed: {e}")

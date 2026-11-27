@@ -588,6 +588,144 @@ here before moving on, even if you also wrote it up elsewhere.
 
 ## Active (Phase 3)
 
+- [x] **FIXED 2026-11-25 — deep live-vs-backtest structural diff (owner
+  follow-up: "the goal is for the live to mimic the backtest"), two
+  highest-value gaps closed, three still open pending validation.**
+  Full diff investigation ranked 5 structural differences between
+  `pyq_p4.py`'s `SIGNAL_ONLY_MODE` close-check and `walkforward.py`'s
+  own simulation:
+  1. **[FIXED]** Live had ZERO fee/slippage/funding modeling, ever —
+     grepped `pyq_p4.py`/`p4_utils.py` for `MAKER_FEE|TAKER_FEE|
+     SLIPPAGE|funding`: zero matches. Every simulated fill was
+     completely frictionless, structurally overstating live's realized
+     returns vs. walkforward's own net-of-friction numbers. Fixed by
+     porting walkforward's exact constants (`MAKER_FEE=0.0002`,
+     `TAKER_FEE=0.0005`, `ENTRY_SLIPPAGE_PCT=0.0003`,
+     `TP_EXIT_SLIPPAGE_PCT=0.0004`, `SL_EXIT_SLIPPAGE_PCT=0.0008`,
+     `FUNDING_RATE_PER_8H=0.0001`) into `pyquant_signal_math.py`
+     (`funding_cost()`/`net_outcome_pct()`, new), and switching
+     `pyq_p4.py`'s `_check_signal_only_closes()` to use
+     `net_outcome_pct()` instead of the old frictionless `outcome_pct()`
+     wherever `qty`/`entry_capital` are available (falls back to the
+     old calc otherwise — best-effort, never blocks a close).
+  2. **[FIXED]** Live was completely missing walkforward's profit-target
+     early-exit mechanism — `walkforward.py` checks SL/TP first, and
+     ONLY IF NEITHER HIT, closes early via MARKET once unrealized PnL
+     crosses `profit_target_threshold()` (already shared,
+     `PROFIT_TARGET_FRACTION = {"BTC": 0.225, "ETH": 0.175}` of
+     margin-at-risk) — grepped `pyq_p4.py` for `profit_target_threshold|
+     PROFIT_TARGET`: zero matches before this fix. This likely explains
+     why backtest's BTC "TP" wins cluster so tightly around a ~3.3%
+     median (see the audit doc's Finding 5) — those are mostly
+     profit-target MARKET exits, not real TP-price hits, and live was
+     never taking them, always running trades to the full TP/SL
+     distance instead. Ported into `_check_signal_only_closes()`
+     — judged low-risk since it strictly adds an earlier, more
+     conservative exit path; doesn't touch entries, gates, or SL/TP
+     pricing. Both fixes verified via `py_compile` and manual
+     calculation against a real trade's numbers (not yet confirmed
+     against a live deploy).
+  3. **[NOT FIXED, flagged]** UKF retrains completely from scratch every
+     hour in live's active path (`_fresh_signal_ukf_predict()`, gated
+     by `bypass_persisted_ukf_for_signal`, **confirmed still on by
+     default**), vs. walkforward training once/simulated-day then
+     evolving the SAME filter object hour-to-hour via `step_ukf()`
+     (`.update()`/`.predict()`, carrying velocity/covariance state
+     forward). This is the single most literal violation of "run the
+     backtest script every hour" — walkforward's intra-day hours are
+     sequential Kalman updates, not independent recomputations. The
+     correct, state-carrying path already exists
+     (`retrain_daily_ukfs()` + `_persist_ukf_state()`/
+     `_restore_ukf_state()`, bug-fixed in `889a221`) but the bypass
+     flag was deliberately left on pending validation that the fixed
+     persisted path actually reproduces walkforward's real numbers —
+     **not flipped this session**, per the standing rule to validate a
+     strategy-affecting change via walkforward before trusting live.
+  4. **[NOT FIXED, flagged]** No `is_fillable()` equivalent — walkforward
+     rejects a Limit entry whose price never traded within the bar's
+     real `[low, high]`; live's `simulate_signal_entry()` fills every
+     signal instantly and unconditionally. Same root cause as the
+     Market-only-orders item below.
+  5. **[NOT FIXED, flagged]** `tp_inc` is hardcoded in walkforward
+     (`1.004` BTC / `1.05` ETH, never exposed to its optimizer) but
+     read from the nightly-optimized params dict in live — live's TP
+     target can drift from what walkforward's validated simulation
+     actually used for the "same" signal. Also flagged: two
+     independently-maintained `generate_signal()` implementations
+     (`walkforward.py`'s local function vs. `p4_utils.py`'s
+     `SignalGenerator` method) — same class of drift risk as the
+     p4_search/walkforward optimizer fork already documented in
+     CLAUDE.md.
+  Not yet confirmed on a live deploy; not yet pushed as of this entry
+  (see git status / this session's commit).
+
+- [x] **DONE 2026-11-25 — Dashboard Returns(%) card gets a COMP toggle
+  (owner request), Compare page's day-by-day table switched from
+  average to cumulative daily return, aggregate StatCard mismatch
+  fixed.** Three parts:
+  1. `compute_live_performance()` (`pyquant_state.py`) gained a
+     `compounded_pnl_pct` field alongside the existing
+     `cumulative_pnl_pct` (additive) — `prod(1+r) - 1` over the same
+     `pct_vals`. `pages/index.js`'s `ReturnsWindowCard()` gained a
+     "COMP" toggle button to the left of the time-range dropdown,
+     switching the displayed figure between the two and labeling which
+     one is showing ("additive"/"compounded") in the stat's caption.
+  2. **Root cause of a second avg-vs-cumulative mismatch, found while
+     fixing the first**: the Compare page's Day-by-Day Trade
+     Reconciliation table compared live vs. backtest for a given day
+     using `avg_pnl_pct` (mean per-trade return) — a day with 1 trade at
+     +20% could show as "worse" than a day with 10 trades averaging
+     +2% each, the wrong measure for "how did this day do." Fixed by
+     adding `daily_return_pct` (sum of that day's `pct_vals`, additive)
+     to `compute_comparison_buckets()`'s `_bucket()` helper
+     (`pyquant_state.py`) alongside the existing `avg_pnl_pct` (left in
+     place for any other caller), and switching `pages/compare.js`'s
+     table headers/cells/delta-calculation to the new field, with a
+     tooltip explicitly noting it's a cumulative day figure, not an
+     average.
+  3. **Third mismatch, found by the same audit**: the aggregate "Live
+     Tracking Aggregate" card's "Avg Return (%)" StatCard sat directly
+     across from "Latest Walkforward Backtest"'s "Total Return (%)"
+     (cumulative over the whole run) — comparing a per-trade average
+     against a cumulative total side-by-side implied they were the same
+     kind of number. Fixed by switching the live card to
+     `cumulative_pnl_pct`, relabeled "Total Return (%, additive)" so
+     the two cards now answer the same question.
+  Build verified clean (`npm run build`, all 8 pages); not yet pushed.
+
+- [ ] **EVALUATED, NOT YET APPLIED 2026-11-25 — owner's proposed fixed
+  BTC 17.5% / ETH 25% stop-loss, using drawdown-at-SL as a proxy for
+  MAE (max adverse excursion) per the owner's own suggestion.** Against
+  backtest run #126's actual SL-hit trades: BTC (n=6) median -14.78%,
+  mean -15.34%, p75 -16.69%, p90 -19.88%, max -22.65%; ETH (n=17)
+  median -14.09%, mean -18.72%, p75 -20.91%, p90 -31.16%, max -57.02%.
+  Both proposed values land just above the median/mean and below the
+  p90/max — i.e. as a hard fixed-% cap they would provably eliminate
+  today's worst tail losses (BTC's -22.65% max capped at -17.5%; ETH's
+  catastrophic -57.02% max capped at -25%), which is provable directly
+  from the data (no trade could ever lose more than the fixed % once
+  it replaces the current fixed-DOLLAR `sl_delta()`). What is **not**
+  knowable from current data: whether loosening the "typical" case
+  (BTC's current median/mean SL loss of ~14.8%/15.3% up to a uniform
+  17.5%; ETH's ~14.1%/18.7% up to 25%) would let more trades run into
+  a bigger loss before stopping, or whether tightening the handful of
+  wide-stop trades down to the cap would have clipped them right before
+  a favorable reversal — answering that needs either real per-trade MAE
+  tracking (the continuous adverse-excursion path, not just the
+  entry/exit snapshot, still doesn't exist anywhere — see the item
+  above) or an actual walk-forward run with these fixed-% values
+  plugged in against real historical OHLC, which this sandbox can't do
+  (no network access to fetch/re-run against Alpaca data). **Verdict:
+  directionally sound as a tail-risk cap, sample sizes are thin (n=6
+  BTC is especially low-confidence), recommend testing via a real
+  GitHub Actions walkforward run with `sl_delta()` temporarily switched
+  to fixed-percent (`{"BTC": 0.175, "ETH": 0.25}` on margin-at-risk,
+  replacing the current fixed-dollar delta) before committing to it
+  live — same "validate via walkforward before trusting live" standing
+  rule as the UKF bypass above.** Not implemented this session (a
+  strategy-affecting SL change, not a safe mechanical fix like the
+  friction/profit-target items above).
+
 - [ ] **OPEN, diagnosed 2026-11-23 — full week-plus audit: SL is fixed-
   dollar (not fixed-%), so leveraged loss-on-SL varies wildly with
   price level; no MAE (max adverse excursion) tracking exists live or

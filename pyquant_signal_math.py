@@ -46,6 +46,75 @@ DEFAULT_ATR_MULTIPLIER = 1.8
 PROFIT_TARGET_FRACTION = {"BTC": 0.225, "ETH": 0.175}
 
 
+# ── Fees / slippage / funding ────────────────────────────────────────────────
+# Added 2026-11-25 — ported EXACTLY from walkforward.py's own module-level
+# constants (MAKER_FEE/TAKER_FEE/ENTRY_SLIPPAGE_PCT/TP_EXIT_SLIPPAGE_PCT/
+# SL_EXIT_SLIPPAGE_PCT/FUNDING_RATE_PER_8H), per a full live-vs-backtest
+# structural audit that found live's SIGNAL_ONLY_MODE close-check applied
+# NONE of this friction — every simulated fill was completely frictionless,
+# which structurally overstated live's realized returns relative to what
+# walkforward's own validated backtest reports for an identical signal.
+# walkforward.py's own constants are left untouched (it stays the trusted
+# reference, zero behavior change there) — these are the same numbers,
+# finally available for live to use too.
+MAKER_FEE            = 0.0002
+TAKER_FEE            = 0.0005
+ENTRY_SLIPPAGE_PCT    = 0.0003
+TP_EXIT_SLIPPAGE_PCT  = 0.0004
+SL_EXIT_SLIPPAGE_PCT  = 0.0008
+FUNDING_RATE_PER_8H   = 0.0001
+
+
+def funding_cost(opened_at, closed_at, qty: float, entry_price: float) -> float:
+    """Funding accrued over the position's hold time, charged once per
+    completed 8-hour period — matches walkforward.py's funding_cost()
+    exactly (same formula, same constant). Accepts ISO strings or
+    datetimes for opened_at/closed_at; returns 0.0 on any parse failure
+    (best-effort, never blocks a close)."""
+    from datetime import datetime as _dt
+    try:
+        ed = opened_at if hasattr(opened_at, "year") else _dt.fromisoformat(str(opened_at))
+        xd = closed_at if hasattr(closed_at, "year") else _dt.fromisoformat(str(closed_at))
+        periods = int((xd - ed).total_seconds() // (8 * 3600))
+        return max(0, periods) * FUNDING_RATE_PER_8H * qty * entry_price
+    except Exception:
+        return 0.0
+
+
+def net_outcome_pct(side: str, entry_price: float, trigger_price: float, leg: str,
+                     qty: float, entry_capital: float,
+                     opened_at=None, closed_at=None) -> float:
+    """Leveraged % return on entry_capital (margin-at-risk), net of exit
+    slippage + taker fee + funding — the live counterpart to
+    walkforward.py's apply_exit()/market_exit()/funding_cost() chain
+    applied to a real trade, so a live SL/TP/profit-target close nets out
+    the same kind of friction a real fill would have, instead of the
+    frictionless exact-trigger-price fill SIGNAL_ONLY_MODE used before.
+
+    `leg` is "SL", "TP", or "MARKET" (the profit-target early exit,
+    which — matching walkforward's market_exit() exactly — gets taker
+    fee but NO slippage, since it isn't a resting order at a fixed
+    trigger price). Entry slippage/fee is intentionally NOT applied
+    here: live's entry_price is already fixed by the time a signal is
+    logged (SL/TP are computed relative to it), and re-deriving that
+    at close time would retroactively change a number other fields
+    already depend on — exit-side friction is where walkforward's own
+    numbers are dominated anyway (SL exit slippage is 2.7x entry's)."""
+    if entry_price <= 0 or qty <= 0 or entry_capital <= 0:
+        return 0.0
+    is_buy = side.capitalize() == "Buy"
+    if leg == "MARKET":
+        filled = trigger_price
+    else:
+        slip = SL_EXIT_SLIPPAGE_PCT if leg == "SL" else TP_EXIT_SLIPPAGE_PCT
+        filled = trigger_price * (1 - slip) if is_buy else trigger_price * (1 + slip)
+    pnl_raw = compute_profit(side, entry_price, filled, qty)
+    exit_commission = TAKER_FEE * qty * filled
+    fc = funding_cost(opened_at, closed_at, qty, entry_price) if opened_at and closed_at else 0.0
+    net_pnl = pnl_raw - exit_commission - fc
+    return net_pnl / entry_capital
+
+
 def symbol_key(symbol: str) -> str:
     """Normalizes any of the system's symbol spellings (BTC/USD, BTC, BTCUSDT, ...) to 'BTC' or 'ETH'."""
     s = symbol.upper()

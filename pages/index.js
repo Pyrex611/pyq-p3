@@ -28,6 +28,7 @@ const RETURNS_WINDOWS = [
 
 function ReturnsWindowCard() {
   const [window_, setWindow] = useState("24h");
+  const [compounded, setCompounded] = useState(false);
   const [res, setRes] = useState(null);
   const [error, setError] = useState(null);
 
@@ -39,22 +40,48 @@ function ReturnsWindowCard() {
     return () => { cancelled = true; };
   }, [window_]);
 
-  const pct = res?.cumulative_pnl_pct ?? null;
+  // 2026-11-25: COMP toggles between the additive sum (sum of each
+  // trade's own % return — what a flat/reset stake per trade actually
+  // produced) and the geometric/compounded figure (prod(1+r) - 1 — what
+  // the same sequence of returns would do applied to a real, growing
+  // wallet balance). See the 2026-11-23 audit doc's Finding 3 for why
+  // these differ and neither is simply "the bug" — additive is correct
+  // for today's SIGNAL_ONLY_MODE flat-balance reality; compounded is
+  // what the number becomes once live sizes trades off a real balance.
+  const pct = compounded ? (res?.compounded_pnl_pct ?? null) : (res?.cumulative_pnl_pct ?? null);
 
   return (
     <div className="card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 6 }}>
         <h3 style={{ margin: 0 }}>Returns (%)</h3>
-        <select
-          className="dropdown-select"
-          style={{ fontSize: 11, padding: "3px 6px" }}
-          value={window_}
-          onChange={(e) => setWindow(e.target.value)}
-        >
-          {RETURNS_WINDOWS.map(([val, label]) => (
-            <option key={val} value={val}>{label}</option>
-          ))}
-        </select>
+        <div style={{ display: "flex", gap: 4 }}>
+          <button
+            type="button"
+            onClick={() => setCompounded((c) => !c)}
+            title={compounded
+              ? "Showing compounded (geometric) return — click for additive (sum of each trade's %)"
+              : "Showing additive (sum of each trade's %) — click for compounded (geometric) return"}
+            className="dropdown-select"
+            style={{
+              fontSize: 10, padding: "3px 6px", cursor: "pointer",
+              fontWeight: 600,
+              background: compounded ? "var(--accent, #3ddc84)" : undefined,
+              color: compounded ? "#06281a" : undefined,
+            }}
+          >
+            COMP
+          </button>
+          <select
+            className="dropdown-select"
+            style={{ fontSize: 11, padding: "3px 6px" }}
+            value={window_}
+            onChange={(e) => setWindow(e.target.value)}
+          >
+            {RETURNS_WINDOWS.map(([val, label]) => (
+              <option key={val} value={val}>{label}</option>
+            ))}
+          </select>
+        </div>
       </div>
       {error ? (
         <div className="stat-label" style={{ color: "var(--red)" }}>—</div>
@@ -62,7 +89,7 @@ function ReturnsWindowCard() {
         <>
           <div className={`stat-value ${pnlClass(pct ?? 0)}`}>{pct !== null ? fmtPct(pct) : "—"}</div>
           <div className="stat-label">
-            {res ? `${res.trade_count} trade${res.trade_count === 1 ? "" : "s"}${res.win_rate_pct != null ? ` · ${res.win_rate_pct.toFixed(1)}% win` : ""}` : "loading…"}
+            {res ? `${res.trade_count} trade${res.trade_count === 1 ? "" : "s"}${res.win_rate_pct != null ? ` · ${res.win_rate_pct.toFixed(1)}% win` : ""} · ${compounded ? "compounded" : "additive"}` : "loading…"}
           </div>
         </>
       )}

@@ -195,7 +195,18 @@ export default function Compare() {
         <div className="card">
           <h3>Live Tracking Aggregate</h3>
           <div className="grid cols-2" style={{ gap: 14 }}>
-            <StatCard label="Avg Return (%)" value={fmtPct(live.avg_pnl_pct)} cls={pnlClass(live.avg_pnl_pct)} />
+            {/* 2026-11-25: was "Avg Return (%)" (per-trade average) sitting
+                directly across from the backtest card's "Total Return (%)"
+                (cumulative over the whole run) — an apples-to-oranges pair
+                that made the two cards look comparable when they measured
+                different things. cumulative_pnl_pct is the additive-sum
+                counterpart to the backtest's own cumulative figure, so the
+                two cards now answer the same question. */}
+            <StatCard
+              label="Total Return (%, additive)"
+              value={fmtPct(live.cumulative_pnl_pct)}
+              cls={pnlClass(live.cumulative_pnl_pct)}
+            />
             <StatCard label="Win Rate (%)" value={live.win_rate_pct != null ? `${live.win_rate_pct.toFixed(1)}%` : "—"} />
             <StatCard label="Total Trades" value={live.trade_count ?? "—"} />
             <StatCard label="Win / Loss Count" value={`${live.win_count ?? 0} / ${live.loss_count ?? 0}`} />
@@ -235,10 +246,10 @@ export default function Compare() {
                 <th>Date (UTC)</th>
                 <th>Live Trades</th>
                 <th>Live Win %</th>
-                <th>Live Avg %</th>
+                <th title="Day's cumulative return — sum of that day's trade %s, not an average">Live Return % (day)</th>
                 <th>Backtest Trades</th>
                 <th>Backtest Win %</th>
-                <th>Backtest Avg %</th>
+                <th title="Day's cumulative return — sum of that day's trade %s, not an average">Backtest Return % (day)</th>
                 <th>Return Delta (Live - Sim)</th>
               </tr>
             </thead>
@@ -247,7 +258,11 @@ export default function Compare() {
                 const l = liveByDay[day];
                 const b = backtestByDay[day];
                 const aligned = alignedByDay[day];
-                const delta = l && b && l.avg_pnl_pct !== null && b.avg_pnl_pct !== null ? l.avg_pnl_pct - b.avg_pnl_pct : null;
+                // 2026-11-25: was l.avg_pnl_pct - b.avg_pnl_pct (per-trade
+                // average) — switched to daily_return_pct (each day's
+                // additive cumulative return) so this compares "how the
+                // day did" on both sides, not "what a typical trade did."
+                const delta = l && b && l.daily_return_pct !== null && b.daily_return_pct !== null ? l.daily_return_pct - b.daily_return_pct : null;
                 const isExpanded = expandedDay === day;
 
                 return (
@@ -261,10 +276,10 @@ export default function Compare() {
                       </td>
                       <td className="mono">{l ? l.trade_count : "—"}</td>
                       <td className="mono">{l?.win_rate_pct != null ? `${l.win_rate_pct.toFixed(1)}%` : "—"}</td>
-                      <td className={`mono ${pnlClass(l?.avg_pnl_pct)}`}>{l?.avg_pnl_pct != null ? fmtPct(l.avg_pnl_pct) : "—"}</td>
+                      <td className={`mono ${pnlClass(l?.daily_return_pct)}`}>{l?.daily_return_pct != null ? fmtPct(l.daily_return_pct) : "—"}</td>
                       <td className="mono">{b ? b.trade_count : "—"}</td>
                       <td className="mono">{b?.win_rate_pct != null ? `${b.win_rate_pct.toFixed(1)}%` : "—"}</td>
-                      <td className={`mono ${pnlClass(b?.avg_pnl_pct)}`}>{b?.avg_pnl_pct != null ? fmtPct(b.avg_pnl_pct) : "—"}</td>
+                      <td className={`mono ${pnlClass(b?.daily_return_pct)}`}>{b?.daily_return_pct != null ? fmtPct(b.daily_return_pct) : "—"}</td>
                       <td className={`mono ${delta !== null ? (delta >= 0 ? "delta-pos" : "delta-neg") : ""}`}>
                         {delta !== null ? fmtPct(delta) : "—"}
                       </td>
