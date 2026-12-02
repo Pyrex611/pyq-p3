@@ -258,6 +258,39 @@ def set_signal_source(body: SignalSourceSettings):
     }
 
 
+class UkfBypassSettings(BaseModel):
+    """2026-12-01 (owner request: "add bypass_persisted_ukf_for_signal
+    to the Settings UI for easy toggle just in case") — same
+    read-a-flag/write-a-flag pattern as trading_enabled and
+    SignalSourceSettings above: this API never flips the UKF path
+    itself, it only sets the kv flag pyq_p4.py's hourly_task() already
+    reads fresh every tick (state_store.get_json(_BYPASS_PERSISTED_UKF_KEY,
+    False) — default changed to False on 2026-12-01, see PLAN.md, after
+    the from-scratch-every-tick path was found to be why live signal
+    generation had gone silent for 5 days). True = bypass ON (fresh
+    from-scratch UKF retrain every tick, momentum-less, the setting
+    that caused the drought); False = bypass OFF (persisted/restored
+    UKF state, momentum-carrying, matches walkforward.py and the
+    optimizer's own assumptions — now the default)."""
+    bypass_persisted_ukf_for_signal: Optional[bool] = None
+
+
+@app.get("/api/ukf-bypass")
+def get_ukf_bypass():
+    return {
+        "bypass_persisted_ukf_for_signal": bool(state_store.get_json("bypass_persisted_ukf_for_signal", False)),
+    }
+
+
+@app.post("/api/ukf-bypass")
+def set_ukf_bypass(body: UkfBypassSettings):
+    if body.bypass_persisted_ukf_for_signal is not None:
+        state_store.set_json("bypass_persisted_ukf_for_signal", bool(body.bypass_persisted_ukf_for_signal))
+    return {
+        "bypass_persisted_ukf_for_signal": bool(state_store.get_json("bypass_persisted_ukf_for_signal", False)),
+    }
+
+
 class OptimizerTriggerRequest(BaseModel):
     """2026-11-04 — POST /api/optimizer/trigger body. `which` picks
     which optimizer(s) to run on the NEXT cron tick (~5 min, GitHub

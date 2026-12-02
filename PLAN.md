@@ -588,6 +588,78 @@ here before moving on, even if you also wrote it up elsewhere.
 
 ## Active (Phase 3)
 
+- [x] **FIXED 2026-12-01/02 — root cause of the 5-day zero-signal
+  drought found and fixed (owner report: "since the recent updates, no
+  signal has been generated... signal generation should never be
+  impeded"), plus Telegram alerts expanded and a Settings toggle
+  added.**
+  - **Root cause, confirmed with real data, not speculation**: GitHub
+    Actions run history (`gh run list`/`gh run view --log`) showed the
+    cron itself ticking cleanly every 5 minutes the whole time (no
+    crashes, no exceptions) — it just logged "No signal" every single
+    hour, both symbols, for 5 straight days. The live `/api/diagnostics/
+    history` endpoint showed why: the strict-gate diff was consistently
+    a hair below threshold, every single hour — never once clearing it.
+    Compared against that same night's `p4_search.py` optimizer log
+    (`run_grid_search()`'s own output): with the EXACT SAME thresholds
+    live was using (BTC strict=0.00555, stricts=0.0058), the optimizer's
+    own internal backtest reported 112 trades over 15 days at a 97% win
+    rate. A set of thresholds that the optimizer itself says should fire
+    ~7.5x/day, firing zero times in live over 5 days, is not normal
+    variance — it's a train/serve mismatch. Traced to: `p4_search.py`'s
+    `run_grid_search()` builds each UKF ONCE via `build_ukfs()` then
+    steps it sequentially with `step_ukf()` across the test window (the
+    momentum-carrying method — identical to `walkforward.py`'s and to
+    what `ukf_handler()` already does every live tick) — but live's
+    ACTUAL signal path, gated behind `bypass_persisted_ukf_for_signal`
+    (confirmed still on, default `True` in code since it was added
+    2026-11-13 and never explicitly set in the DB), uses
+    `_fresh_signal_ukf_predict()` instead, which trains a brand-new UKF
+    from scratch every single tick with velocity initialized to 0 — so
+    its predicted next-bar price sits almost exactly on the current
+    price every hour, structurally unable to clear a threshold that was
+    tuned against a momentum-carrying prediction series. This is exactly
+    the mechanism the 2026-11-23 audit's Finding 1 flagged as "highest
+    confidence" but left unflipped pending validation — this incident
+    IS that validation, now with concrete proof via the optimizer's own
+    numbers.
+  - **Fixed**: `bypass_persisted_ukf_for_signal`'s code default flipped
+    from `True` to `False` in `pyq_p4.py` (the DB key was never
+    explicitly set, so this flip takes effect on the very next deployed
+    tick with no data migration needed). Live now uses the persisted/
+    restored UKF state path by default — the same one `walkforward.py`
+    and both optimizers already assume, and whose own bug (stale
+    `sigmas_f` making `.update()` a no-op) was already fixed earlier in
+    `889a221`.
+  - **Added, same incident — owner request**: `bypass_persisted_ukf_for
+    _signal` is now also exposed as a toggle on the Settings page ("UKF
+    Prediction Source (signal generation)" card, OFF=persisted/default
+    vs ON=fresh), backed by new `GET`/`POST /api/ukf-bypass` — same
+    read-a-flag/write-a-flag pattern as `trading_enabled`, so a future
+    "just in case" revert needs no code push.
+  - **Added, same incident — owner request ("Telegram is only pinged
+    1am, at the anchor... signal generation, SL, TP etc should be
+    pinged also")**: confirmed every OTHER `guard.add_alert_to_queue()`
+    call site in `pyq_p4.py` was gated behind a real Binance order
+    event (fill/failure/algo-TP-SL), which never fires under
+    `SIGNAL_ONLY_MODE` (no exchange is ever called) — so the once-daily
+    anchor message was literally the only alert that could ever go out.
+    Added three new pings, reusing the same already-working
+    `guard.add_alert_to_queue()` mechanism: (1) signal generated (both
+    `simulate_signal_entry()`'s `SIGNAL_ONLY_MODE` path and
+    `signal_executor()`'s real-order path), with symbol/side/order
+    type/entry/SL/TP; (2) SL hit; (3) TP hit — labeled distinctly for a
+    real TP-price hit vs. the 2026-11-25 profit-target early-exit
+    (`exit_leg == "MARKET"`), both in `_check_signal_only_closes()`.
+  - Verified: `py_compile` clean on all touched Python files; `npm run
+    build` clean (all 8 pages, including the Settings page restructure
+    — an earlier pass of this edit accidentally nested the existing
+    "Run Optimizer Now"/"Anchor Now"/"Generate Signal Now" controls
+    inside the new UKF card's conditional block; caught and fixed before
+    commit by diffing the file against its pre-edit content). Not yet
+    confirmed against a live deploy — next real signal (or lack of one)
+    on the following few ticks is the field confirmation to watch for.
+
 - [x] **FIXED 2026-11-25 — deep live-vs-backtest structural diff (owner
   follow-up: "the goal is for the live to mimic the backtest"), two
   highest-value gaps closed, three still open pending validation.**

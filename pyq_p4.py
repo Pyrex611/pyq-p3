@@ -738,7 +738,7 @@ def retrain_daily_ukfs():
     _persist_runtime_flags()
 
 
-_BYPASS_PERSISTED_UKF_KEY = "bypass_persisted_ukf_for_signal"  # kv flag, default True — see below
+_BYPASS_PERSISTED_UKF_KEY = "bypass_persisted_ukf_for_signal"  # kv flag, default False as of 2026-12-01 — see hourly_task()'s call site below
 
 
 def _fresh_signal_ukf_predict(symbol_alpaca: str):
@@ -975,6 +975,24 @@ def simulate_signal_entry(signal: dict, trade_val: float):
     except Exception as e:
         logger.warning(f"simulate_signal_entry: log_signal failed (non-fatal): {e}")
 
+    # 2026-12-01 (owner report: "Telegram is only pinged 1am, at the
+    # anchor" — signal generation/SL/TP should ping too) — every other
+    # add_alert_to_queue() call site in this file is gated behind a real
+    # Binance order event (order fill/failure/algo-TP-SL), which never
+    # happens under SIGNAL_ONLY_MODE (no exchange is ever called), so the
+    # once-daily anchor ping in p4_orchestra.py was literally the only
+    # alert that could ever fire. This is the SIGNAL_ONLY_MODE entry path
+    # (simulate_signal_entry(), what's actually in use today per .env) —
+    # see signal_executor() for the real-order-mode counterpart, alerted
+    # the same way just below its own log_signal() call.
+    try:
+        guard.add_alert_to_queue(
+            f"📈 {symbol} {order_side} signal ({signal.get('order_type', '?')}) "
+            f"@ {entry_price} — SL {signal.get('sl_price')} / TP {signal.get('tp_price')}"
+        )
+    except Exception as e:
+        logger.warning(f"simulate_signal_entry: Telegram alert failed (non-fatal): {e}")
+
     signals.append(signal)
     ordered = True
     return signal, ordered
@@ -1104,6 +1122,20 @@ def signal_executor(signal: dict, trade_val: float):
             )
         except Exception as e:
             logger.warning(f"SignalExecutor: log_signal failed (non-fatal): {e}")
+
+        # 2026-12-01 — same signal-generation ping as
+        # simulate_signal_entry()'s SIGNAL_ONLY_MODE path, for the real-
+        # order (paper/live) path: a real order fill already alerts via
+        # the resilience layer's own call sites, but this is the "a
+        # signal fired" ping itself, distinct from "the order filled".
+        try:
+            guard.add_alert_to_queue(
+                f"📈 {symbol} {order_side} signal ({order_type}) "
+                f"@ {entry_price} — SL {signal.get('sl_price')} / TP {signal.get('tp_price')} "
+                f"(order #{response['orderId']})"
+            )
+        except Exception as e:
+            logger.warning(f"SignalExecutor: Telegram alert failed (non-fatal): {e}")
 
         return signal, response, ordered
     except Exception as e:
@@ -1288,6 +1320,19 @@ def _check_signal_only_closes(symbol: str, bar_high: float, bar_low: float) -> N
                 f"[SIGNAL-ONLY] {symbol} signal #{row['id']} {status} ({exit_leg}) @ {hit_price} "
                 f"({pnl_pct:+.2%}, net of fees/slippage/funding, DB-driven close-check)"
             )
+            # 2026-12-01 (owner report: Telegram should ping on SL/TP too,
+            # not just the 1am anchor) — exit_leg is "SL", "TP" (a real
+            # TP-price hit) or "MARKET" (the profit-target early exit,
+            # 2026-11-25 addition); labeled distinctly so a win doesn't
+            # read as having hit the actual TP price when it didn't.
+            emoji = "🟢" if pnl_pct >= 0 else "🔴"
+            leg_label = {"SL": "SL hit", "TP": "TP hit", "MARKET": "profit-target exit"}.get(exit_leg, exit_leg)
+            try:
+                guard.add_alert_to_queue(
+                    f"{emoji} {symbol} signal #{row['id']} closed — {leg_label} @ {hit_price} ({pnl_pct:+.2%})"
+                )
+            except Exception as alert_err:
+                logger.warning(f"_check_signal_only_closes ({symbol}): Telegram alert failed (non-fatal): {alert_err}")
         except Exception as e:
             logger.warning(f"_check_signal_only_closes ({symbol}): update_signal_outcome failed: {e}")
 
@@ -1664,12 +1709,44 @@ def hourly_task(manual: bool = False):
                     # unchanged and keep running every tick regardless —
                     # this only decides which pred/high_pred/low_pred
                     # tuple actually reaches generate_signal() a few
-                    # lines down. Gated behind a kv flag (default True)
-                    # so it can be turned off from a future Settings
-                    # control without a code push once the bug is fixed.
+                    # lines down.
+                    #
+                    # 2026-12-01 — DEFAULT FLIPPED TO OFF (owner report:
+                    # zero signals fired for 5 straight days, "signal
+                    # generation should never be impeded"). Root cause
+                    # found: `_fresh_signal_ukf_predict()` trains a brand
+                    # new UKF from scratch every single tick, starting
+                    # velocity at 0 (`_make_ukf`'s `u.x = [init_val, 0.0]`)
+                    # — it carries NO momentum between ticks, so its
+                    # predicted next-bar price sits almost exactly on the
+                    # current price every single hour, which almost never
+                    # clears the strict-gate threshold regardless of how
+                    # that threshold is tuned. Confirmed directly against
+                    # p4_search.py's own nightly optimizer: its
+                    # run_grid_search() builds the SAME UKFs ONCE via
+                    # build_ukfs() and then steps them sequentially with
+                    # step_ukf() across the test window (the persisted/
+                    # momentum-carrying method — identical to
+                    # walkforward.py's and to what ukf_handler() above
+                    # already does every tick) — and with the exact
+                    # thresholds it picked (BTC 0.00555/0.0058, Dec 1),
+                    # that momentum-carrying prediction series produced
+                    # 112 trades over 15 days at a 97% win rate. Feeding
+                    # those SAME thresholds predictions from the flat,
+                    # momentum-less from-scratch retrain (this bypass
+                    # path) is a train/serve mismatch that explains the
+                    # live drought precisely. The persisted-state path
+                    # (ukf_handler() above, fed from _restore_ukf_state(),
+                    # whose sigma-point no-op bug was already fixed in
+                    # 889a221) is what both walkforward.py and the
+                    # optimizer that picks live's thresholds actually
+                    # assume — so it's now the default. Gated behind a kv
+                    # flag, exposed in Settings ("Bypass persisted UKF for
+                    # signal generation") for an easy toggle back on if a
+                    # problem turns up — see PLAN.md's 2026-12-01 entry.
                     signal_source_pred = "persisted_fallback"
                     fresh_pred = fresh_high_pred = fresh_low_pred = None
-                    if state_store.get_json(_BYPASS_PERSISTED_UKF_KEY, True):
+                    if state_store.get_json(_BYPASS_PERSISTED_UKF_KEY, False):
                         fresh = _fresh_signal_ukf_predict(symbol)
                         if fresh is not None:
                             fresh_pred, fresh_high_pred, fresh_low_pred = fresh

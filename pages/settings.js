@@ -59,6 +59,9 @@ export default function Settings() {
   const [sigTrigger, setSigTrigger] = useState(null);
   const [sigTriggerError, setSigTriggerError] = useState(null);
   const [sigTriggerBusy, setSigTriggerBusy] = useState(false);
+  const [ukfBypass, setUkfBypass] = useState(null);
+  const [ukfBypassError, setUkfBypassError] = useState(null);
+  const [ukfBypassBusy, setUkfBypassBusy] = useState(false);
 
   useEffect(() => {
     try {
@@ -125,6 +128,16 @@ export default function Settings() {
     }
   }
 
+  async function loadUkfBypass() {
+    try {
+      const d = await apiGet("/ukf-bypass");
+      setUkfBypass(d);
+      setUkfBypassError(null);
+    } catch (e) {
+      setUkfBypassError(e.message);
+    }
+  }
+
   useEffect(() => {
     apiGet("/config").then(setCfg).catch((e) => setCfgError(e.message));
     loadBaseline();
@@ -132,7 +145,20 @@ export default function Settings() {
     loadTrigger();
     loadAnchor();
     loadSigTrigger();
+    loadUkfBypass();
   }, []);
+
+  async function updateUkfBypass(value) {
+    setUkfBypassBusy(true);
+    try {
+      await apiPost("/ukf-bypass", { bypass_persisted_ukf_for_signal: value });
+      await loadUkfBypass();
+    } catch (e) {
+      alert("Could not update UKF bypass setting: " + e.message);
+    } finally {
+      setUkfBypassBusy(false);
+    }
+  }
 
   async function updateSigSource(patch) {
     setSigSourceBusy(true);
@@ -402,6 +428,47 @@ export default function Settings() {
               </p>
             </div>
           </>
+        )}
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <h3>UKF Prediction Source (signal generation)</h3>
+        <p className="hint" style={{ marginTop: -4 }}>
+          Controls which prediction feeds the live entry gates. <strong>OFF (persisted)</strong> uses the
+          same momentum-carrying UKF state walkforward.py and both optimizers assume — one filter per
+          symbol, trained once/day and stepped forward tick by tick. <strong>ON (fresh)</strong> retrains a
+          brand-new UKF from scratch every single hour with zero carried momentum, which was found
+          2026-12-01 to suppress almost all live signal generation (5 days with zero signals — the
+          from-scratch prediction sits too close to the current price to ever clear the strict-entry
+          threshold, no matter how that threshold is tuned). <strong>OFF is now the default.</strong> Leave
+          this ON only if you&apos;re deliberately testing the fresh-retrain path again — flip it back OFF
+          if signals go quiet.
+        </p>
+        {ukfBypassError && <div className="banner error">Could not load ({ukfBypassError}).</div>}
+        {ukfBypass && (
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span style={{ fontSize: 13, color: "var(--text-muted)", minWidth: 170 }}>
+              Bypass persisted UKF (fresh retrain every tick):
+            </span>
+            <div className="mode-switch">
+              <button
+                type="button"
+                className={!ukfBypass.bypass_persisted_ukf_for_signal ? "active off" : ""}
+                disabled={ukfBypassBusy}
+                onClick={() => updateUkfBypass(false)}
+              >
+                OFF (persisted)
+              </button>
+              <button
+                type="button"
+                className={ukfBypass.bypass_persisted_ukf_for_signal ? "active" : ""}
+                disabled={ukfBypassBusy}
+                onClick={() => updateUkfBypass(true)}
+              >
+                ON (fresh)
+              </button>
+            </div>
+          </div>
         )}
       </div>
 
