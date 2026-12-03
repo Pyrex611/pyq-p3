@@ -706,7 +706,10 @@ class SignalGenerator:
         rounds = 0 if is_btc else 2
         # SL delta/floor now come from the shared module (Phase 0
         # unification) so this always matches walkforward.py's sl_price().
-        delta = signal_math.sl_delta(symbol, atr, atr_mult)
+        # entry_price passed through since 2026-12-03 so the shared
+        # SL_MAX_LEVERAGED_PCT cap applies here exactly as it does in
+        # walkforward.py's sl_price() — see sl_delta()'s docstring.
+        delta = signal_math.sl_delta(symbol, atr, atr_mult, entry_price=entry_price)
 
         if trend == "up":
             return round(entry_price - delta, rounds)

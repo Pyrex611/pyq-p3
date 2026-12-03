@@ -2,6 +2,22 @@ import { useEffect, useState } from "react";
 import Layout from "../components/Layout";
 import { apiGet, fmtPct, fmtPrice, fmtTime, pnlClass, statusLabel } from "../lib/api";
 
+// Mirrors components/backtest/RunDetailModal.jsx's SYSTEM_LEVERAGE /
+// tradeDrawdownPct() — same convention, applied here to live signals.
+// Every stored sl_price was computed leverage-free (a raw price level),
+// so the % distance from entry to SL has to be multiplied by this same
+// constant to read as the leveraged max-loss figure the Dashboard/
+// Compare pages' PnL% already is (2026-11-23 drawdown-scale fix).
+const SYSTEM_LEVERAGE = 10;
+
+function signalDrawdownPct(s) {
+  if (s.entry_price == null || s.sl_price == null || s.entry_price <= 0) return null;
+  const raw = s.side === "BUY"
+    ? (s.entry_price - s.sl_price) / s.entry_price
+    : (s.sl_price - s.entry_price) / s.entry_price;
+  return raw * SYSTEM_LEVERAGE;
+}
+
 // 2026-11-13 (owner UI request): "the rows in the signals page should be
 // clickable to reveal all the details on that signal, the position, and
 // every data regarding that tick as is currently being collected."
@@ -143,7 +159,11 @@ export default function Signals() {
           <thead>
             <tr>
               <th>Symbol</th><th>Side</th><th>Status</th><th>Entry</th><th>Outcome</th>
-              <th>PnL</th><th>Mode</th><th>Opened</th><th>Closed</th>
+              <th>PnL</th>
+              <th title="Max loss risk at entry (SL distance × leverage) — the theoretical worst case at entry, not a measured in-trade excursion">
+                Drawdown (SL, lev.)
+              </th>
+              <th>Mode</th><th>Opened</th><th>Closed</th>
             </tr>
           </thead>
           <tbody>
@@ -167,6 +187,12 @@ export default function Signals() {
                 <td className="mono">{fmtPrice(s.outcome_price)}</td>
                 <td className={pnlClass(s.realized_pnl_pct ?? 0)}>
                   {fmtPct(s.realized_pnl_pct ?? 0)}
+                </td>
+                <td className="mono" style={{ color: "var(--text-faint)" }}>
+                  {(() => {
+                    const dd = signalDrawdownPct(s);
+                    return dd !== null ? fmtPct(-Math.abs(dd)) : "—";
+                  })()}
                 </td>
                 <td>{s.mode}</td>
                 <td>{fmtTime(s.opened_at)}</td>

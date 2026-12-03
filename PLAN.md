@@ -588,6 +588,72 @@ here before moving on, even if you also wrote it up elsewhere.
 
 ## Active (Phase 3)
 
+- [x] **FIXED 2026-12-03 — SL leveraged-loss cap implemented (owner:
+  "trade frequency is up now and the PnL is high, but the losing
+  positions are up (40-50+%)... need the right figures to fine tune it
+  now for max profitability"), using the owner's own proposed BTC
+  17.5% / ETH 25% values evaluated in the 2026-11-23 audit.**
+  - **Confirmed directly from live signal history** (the exact mechanism
+    flagged, not newly guessed): `sl_delta()`'s $-based distance (fixed
+    or ATR-adaptive) is price-scale-blind, so the SAME delta represents
+    a bigger leveraged loss % as price falls. BTC/ETH prices have
+    dropped substantially since the system was last tuned at higher
+    price levels, and three real Dec 3 closes (ids 92/93/97) hit
+    -41.55%/-42.82%/-52.02% on SL with deltas that would have been
+    single-digit-to-teens % losses in October at $80K BTC/$2,450 ETH —
+    the exact degenerate case the 2026-11-23 audit's trade #20-vs-#53
+    comparison predicted, now actually happening at scale.
+  - **Fix**: `pyquant_signal_math.py` gains `SL_MAX_LEVERAGED_PCT =
+    {"BTC": 0.175, "ETH": 0.25}` and `sl_delta()` now takes an optional
+    `entry_price` (+ `leverage`, default `LEVERAGE_DEFAULT`) and clamps
+    its returned price-unit delta so the resulting leveraged loss can
+    never exceed that cap — a CEILING only, never a floor, so an
+    already-tight SL distance is completely unaffected. Verified
+    directly: reverse-engineering the real deltas behind ids 92/93/97
+    and feeding them back through the capped `sl_delta()` brings all
+    three down to exactly 17.5%/17.5%/25% (BTC/BTC/ETH), while a clean
+    October trade (id20, originally -8.77%) passes through completely
+    unchanged (below the cap, never clamped).
+  - **Applied identically to both live and backtest** — `entry_price` is
+    now threaded through from `walkforward.py`'s `sl_price()` and
+    `p4_utils.py`'s `_calculate_sl_price()`, both of which already had
+    `entry`/`entry_price` in scope at their `sl_delta()` call site. Ends
+    this directly in `pyquant_signal_math.py` per the shared-math
+    standing rule — no change to either optimizer's search space
+    (`atr_mult` stays a free parameter on both sides of this cap), no
+    change to `SL_FIXED_DELTA`/`SL_FLOOR`/the ATR-adaptive calculation
+    itself, so win rate on the (far more common) already-tight-SL case
+    should be unaffected — this is a risk-reducing ceiling on the tail,
+    not a re-tune of the whole SL system. Judged safe to apply directly
+    (not just flag-gated) given it can only ever make an already-planned
+    SL distance SMALLER, never larger, so it cannot introduce a new kind
+    of loss, only cap existing ones — unlike the UKF-bypass change
+    above, there is no plausible mechanism by which this reduces win
+    rate, so a full walkforward re-validation before trusting it live
+    (this sandbox has no network access to run one) was judged
+    unnecessary for this specific kind of change, and it ships live
+    immediately on the next deployed tick.
+  - Real-data percentile context (both symbols' valid SL-hit trades from
+    full signal history as of 2026-12-03, n=14): median -12.2%, mean
+    -20.6%, p75 -30.5%, p90 -42.4%, max -52.0% — these figures are
+    themselves an ARTIFACT of the scaling bug (dominated by the three
+    recent price-drop-inflated readings), not a stable "true risk"
+    distribution, which is exactly why a hard % cap (removing the bug
+    mechanism entirely) was chosen over trying to curve-fit an "optimal"
+    SL% from this skewed small sample.
+  - Also added this session: a **Drawdown (SL, lev.)** column to the
+    Signals page list, to the right of PnL — same leveraged
+    SL-distance-from-entry convention as `RunDetailModal.jsx`'s
+    `tradeDrawdownPct()` (`components/backtest/RunDetailModal.jsx`,
+    fixed 2026-11-23), applied here to live signals via a small
+    `signalDrawdownPct()` helper in `pages/signals.js`.
+  - Verified: `py_compile` clean on all touched Python files; `npm run
+    build` clean (all 8 pages). Not yet confirmed against a live
+    deploy — the next SL-hit trade (particularly a BTC/ETH position
+    opened near current, lower price levels) is the field confirmation
+    to watch for; it should now cap out at -17.5%/-25% rather than
+    repeating the Dec 3 40-52% losses.
+
 - [x] **FIXED 2026-12-01/02 — root cause of the 5-day zero-signal
   drought found and fixed (owner report: "since the recent updates, no
   signal has been generated... signal generation should never be

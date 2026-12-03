@@ -403,8 +403,8 @@ def sl_price(entry: float, side: str, symbol: str,
     attempts ATR-adaptive SL when ATR data is available).
     """
     effective_atr = atr if USE_ATR_SL else 0.0
-    return entry - signal_math.sl_delta(symbol, effective_atr, atr_mult) if side == 'Buy' \
-        else entry + signal_math.sl_delta(symbol, effective_atr, atr_mult)
+    delta = signal_math.sl_delta(symbol, effective_atr, atr_mult, entry_price=entry)
+    return entry - delta if side == 'Buy' else entry + delta
 
 # ════════════════════════════════════════════════════════╗
 # SECTION 5 — UKF ENGINE

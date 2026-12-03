@@ -38,6 +38,32 @@ SL_FIXED_DELTA = {"BTC": 7.5 * 30, "ETH": 16.0 * 1}
 SL_FLOOR = {"BTC": 20.0, "ETH": 8.0}
 DEFAULT_ATR_MULTIPLIER = 1.8
 
+# ── Max leveraged SL loss cap (2026-12-03) ───────────────────────────────────
+# Both SL_FIXED_DELTA and the ATR-adaptive delta above are PRICE-UNIT
+# (dollar) distances, not percentages — so the same delta represents a
+# wildly different leveraged loss % depending on where price currently sits.
+# This was flagged as a risk in the 2026-11-23 audit (BTC trade #20 at
+# $80,813 lost -8.77% on SL; an identical $ delta at $62,049 lost -34.80%)
+# and has since gotten materially worse as BTC/ETH prices fell: real closed
+# trades on 2026-12-03 (ids 92/93/97) hit -41.6%/-42.8%/-52.0% on SL with
+# the SAME fixed/ATR deltas that produced single-digit-to-teens % losses
+# just weeks earlier at higher prices — confirmed from live signal history,
+# not a hypothesis. The owner's own proposed cap (BTC 17.5% / ETH 25%,
+# evaluated against the SL-hit drawdown distribution in the 2026-11-23
+# audit) sits comfortably above the "clean" (pre-price-drop) typical SL
+# distance for both symbols (then-observed median ~12-22%, mostly driven by
+# the handful of already-elevated readings) while completely eliminating
+# the 40%+ blowouts, so it can only tighten the tail, never the common
+# case — applied as a CEILING on sl_delta()'s returned price-unit distance
+# (never a floor), so a normal, already-tight SL distance is completely
+# unaffected. Applied identically in walkforward.py and live (both now pass
+# entry_price through to sl_delta()) so backtest and live stay in sync —
+# this does NOT touch the ATR/fixed-delta calculation itself or either
+# optimizer's search space (atr_mult stays a free parameter either side of
+# this cap), only clamps the rare case where that calculation would have
+# produced a distance this large relative to entry price.
+SL_MAX_LEVERAGED_PCT = {"BTC": 0.175, "ETH": 0.25}
+
 # ── Profit-target early exit ─────────────────────────────────────────────────
 # Fraction of margin-at-risk (the capital actually allocated to a trade,
 # i.e. (position_size * entry_price) / leverage) at which a position is
@@ -125,18 +151,32 @@ def symbol_key(symbol: str) -> str:
     raise ValueError(f"Unknown symbol: {symbol}")
 
 
-def sl_delta(symbol: str, atr: float = 0.0, atr_mult: Optional[float] = None) -> float:
+def sl_delta(symbol: str, atr: float = 0.0, atr_mult: Optional[float] = None,
+             entry_price: Optional[float] = None, leverage: float = LEVERAGE_DEFAULT) -> float:
     """
     The stop-loss distance (in price units) from entry for `symbol`.
     ATR-adaptive when `atr` and `atr_mult` are supplied (and atr > 0);
     otherwise the fixed-dollar delta. Matches walkforward.py's
     `sl_price()` delta calculation exactly.
+
+    2026-12-03: when `entry_price` is supplied, the returned distance is
+    additionally capped so the resulting LEVERAGED loss can never exceed
+    SL_MAX_LEVERAGED_PCT[symbol] — see that constant's comment above for
+    why. `entry_price` is optional (defaults to no cap) only so this
+    function still works standalone/unit-tested without it; every real
+    caller (walkforward.py's sl_price(), p4_utils.py's
+    _calculate_sl_price()) always passes it.
     """
     key = symbol_key(symbol)
     floor = SL_FLOOR[key]
     if atr and atr > 0 and atr_mult is not None:
-        return max(atr_mult * atr, floor)
-    return SL_FIXED_DELTA[key]
+        delta = max(atr_mult * atr, floor)
+    else:
+        delta = SL_FIXED_DELTA[key]
+    if entry_price and entry_price > 0 and leverage > 0:
+        max_delta = entry_price * SL_MAX_LEVERAGED_PCT[key] / leverage
+        delta = min(delta, max_delta)
+    return delta
 
 
 def compute_profit(side: str, entry: float, exit_price: float, qty: float) -> float:
