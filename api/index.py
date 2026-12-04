@@ -291,6 +291,53 @@ def set_ukf_bypass(body: UkfBypassSettings):
     }
 
 
+class SlCapSettings(BaseModel):
+    """2026-12-05 (owner request, reverting 2026-12-03's forced SL cap):
+    "undo the fix, instead set it as input field in the settings to set
+    the amounts manually." Same read-a-value/write-a-value pattern as
+    UkfBypassSettings above: this API never clamps an SL price itself —
+    it only sets the kv key `sl_max_leveraged_pct` that p4_utils.py's
+    _calculate_sl_price() reads fresh on every call and threads into
+    pyquant_signal_math.sl_delta()'s now-opt-in `max_leveraged_pct` cap.
+    None/omitted for a symbol means "no cap for that symbol" — the
+    default, matching pre-2026-12-03 behavior. Values are leveraged-loss
+    fractions (0.175 == 17.5%), same convention as the Drawdown column
+    on the Signals page and the original SL_MAX_LEVERAGED_PCT constant."""
+    btc_max_leveraged_pct: Optional[float] = None
+    eth_max_leveraged_pct: Optional[float] = None
+    btc_enabled: Optional[bool] = None
+    eth_enabled: Optional[bool] = None
+
+
+def _sl_cap_response():
+    cap = state_store.get_json("sl_max_leveraged_pct", None) or {}
+    return {
+        "btc_max_leveraged_pct": cap.get("BTC"),
+        "eth_max_leveraged_pct": cap.get("ETH"),
+        "enabled": bool(cap),
+    }
+
+
+@app.get("/api/sl-cap")
+def get_sl_cap():
+    return _sl_cap_response()
+
+
+@app.post("/api/sl-cap")
+def set_sl_cap(body: SlCapSettings):
+    cap = state_store.get_json("sl_max_leveraged_pct", None) or {}
+    if body.btc_enabled is False:
+        cap.pop("BTC", None)
+    elif body.btc_max_leveraged_pct is not None:
+        cap["BTC"] = float(body.btc_max_leveraged_pct)
+    if body.eth_enabled is False:
+        cap.pop("ETH", None)
+    elif body.eth_max_leveraged_pct is not None:
+        cap["ETH"] = float(body.eth_max_leveraged_pct)
+    state_store.set_json("sl_max_leveraged_pct", cap)
+    return _sl_cap_response()
+
+
 class OptimizerTriggerRequest(BaseModel):
     """2026-11-04 — POST /api/optimizer/trigger body. `which` picks
     which optimizer(s) to run on the NEXT cron tick (~5 min, GitHub

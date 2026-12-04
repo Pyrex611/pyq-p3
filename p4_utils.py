@@ -706,10 +706,18 @@ class SignalGenerator:
         rounds = 0 if is_btc else 2
         # SL delta/floor now come from the shared module (Phase 0
         # unification) so this always matches walkforward.py's sl_price().
-        # entry_price passed through since 2026-12-03 so the shared
-        # SL_MAX_LEVERAGED_PCT cap applies here exactly as it does in
-        # walkforward.py's sl_price() — see sl_delta()'s docstring.
-        delta = signal_math.sl_delta(symbol, atr, atr_mult, entry_price=entry_price)
+        # 2026-12-03: entry_price passed through so an optional leveraged-
+        # loss cap CAN apply here. 2026-12-05: that cap is no longer
+        # automatic (see sl_delta()'s docstring / SL_MAX_LEVERAGED_PCT's
+        # comment in pyquant_signal_math.py) — it only engages when the
+        # owner has explicitly set it via Settings (GET/POST /api/sl-cap),
+        # stored here as the `sl_max_leveraged_pct` kv key, a
+        # {"BTC": pct, "ETH": pct} dict with only the symbols the owner
+        # has configured; unset/empty (the default) means no cap at all,
+        # i.e. the exact pre-2026-12-03 behavior.
+        cap = state_store.get_json("sl_max_leveraged_pct", None)
+        delta = signal_math.sl_delta(symbol, atr, atr_mult, entry_price=entry_price,
+                                      max_leveraged_pct=cap)
 
         if trend == "up":
             return round(entry_price - delta, rounds)

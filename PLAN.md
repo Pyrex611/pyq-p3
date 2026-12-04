@@ -1847,6 +1847,87 @@ here before moving on, even if you also wrote it up elsewhere.
 
 ## Done (newest first)
 
+- **2026-12-05 — Reverted the 2026-12-03 forced SL cap to an opt-in,
+  manually-configurable Settings control; new data-driven cap
+  recommendation.** Owner follow-up after reviewing the new Drawdown
+  column directly: *"the new drawdown included reveals alot. the new
+  drawdown limits would reduce the winrate drastically. undo the fix,
+  instead set it as input field in the settings to set the amounts
+  manually. but looking at the data, what would be the best suggestion."*
+  - **Why the automatic cap was wrong**: the 2026-12-03 entry's own
+    reasoning — "a ceiling can only shrink an already-planned SL
+    distance, never enlarge one, so it can't introduce a new kind of
+    loss" — is true but incomplete: it says nothing about whether
+    tightening a stop changes which exit (SL vs TP) actually gets hit.
+    Pulling the full closed-signal history (ids 3-102) and splitting
+    Drawdown-at-entry (SL-distance × leverage) by outcome instead of
+    just looking at SL-hit trades, as the 2026-11-23 audit had:
+    - BTC closed_tp (n=34): median 14.7%, mean 22.2%, p75 31.5%, p90
+      48.4%, max 52.1%
+    - BTC closed_sl (n=6): median 22.7%, mean 25.8%, p75 38.9%, p90
+      45.5%, max 50.8%
+    - ETH closed_tp (n=50): median 16.8%, mean 20.9%, p75 28.3%, p90
+      39.3%, max 45.3%
+    - ETH closed_sl (n=8): median 12.2%, mean 16.3%, p75 15.9%, p90
+      24.8%, max 41.5%
+    TP and SL distributions overlap heavily at both symbols (BTC's TP
+    median is actually *below* its SL median) — SL-distance-at-entry
+    alone cannot cleanly separate "about to lose" from "about to win."
+    At the original 17.5%/25% cap, 15/34 BTC winners and 17/50 ETH
+    winners (≈30-35% of all TP trades) had a wider-than-cap SL distance
+    at entry, meaning the forced cap would have tightened the stop on
+    roughly a third of all historical wins, for no guaranteed benefit —
+    this is the concrete basis for the owner's "reduce the winrate
+    drastically" concern.
+  - **Reverted**: `pyquant_signal_math.sl_delta()` now takes an
+    `max_leveraged_pct: Optional[dict] = None` parameter — the
+    `SL_MAX_LEVERAGED_PCT` clamp only applies when this dict is
+    explicitly passed (and has an entry for the relevant symbol).
+    Passing `entry_price` alone, which `walkforward.py`'s `sl_price()`
+    still always does, is now a no-op again by default — `walkforward.py`
+    needed NO code change, it's automatically back to exact
+    pre-2026-12-03 behavior since it never passes `max_leveraged_pct`.
+  - **Made configurable**: `p4_utils.py`'s `_calculate_sl_price()` now
+    reads a new `sl_max_leveraged_pct` kv key (`state_store.get_json(...,
+    None)`, a `{"BTC": pct, "ETH": pct}` dict, absent/empty by default)
+    and threads it through to `sl_delta()`'s new parameter — so live
+    only applies a cap when the owner has explicitly set one.
+  - **New `GET`/`POST /api/sl-cap`** (`api/index.py`, same
+    read-a-value/write-a-value pattern as `/api/ukf-bypass` /
+    `trading_enabled`) — never clamps an SL itself, only reads/writes
+    the kv dict; per-symbol enable/disable without clobbering the other
+    symbol's value.
+  - **New Settings UI card** ("Max SL Loss Cap (per symbol)",
+    `pages/settings.js`) — two number inputs (BTC %/ETH %, blank =
+    disabled) with Enable/Update/Disable buttons, each symbol
+    independent, showing the live ACTIVE/no-cap state.
+  - **New data-driven recommendation**, per threshold tested against
+    the real TP/SL split above:
+    - At 17.5%/25% (the original values): 15/34 BTC + 17/50 ETH winners
+      touched, 3/6 BTC + 1/8 ETH SL blowouts capped.
+    - At 25-30%: still 10-11/34 BTC + 12-17/50 ETH winners touched for
+      the same 3 BTC / 1 ETH SL blowouts capped — a worse tradeoff than
+      17.5%, not better.
+    - At 35-40%: 6-7/34 BTC + 5-7/50 ETH winners touched, only the two
+      worst BTC blowouts (ids 97 at 52.0%, 92 at 41.6%) and ETH's id93
+      (42.8%) capped.
+    - At ~45%: only 4/34 BTC + 1/50 ETH winners touched (all sitting
+      right at/above 50%, essentially indistinguishable in width from
+      the blowouts themselves), while still capping BTC's single worst
+      blowout (id97, 52.0% → 45%).
+    **Recommendation given to the owner**: if/when enabling this, start
+    around **BTC 40-45% / ETH 40-45%** rather than the original
+    17.5%/25% — this trims only the genuine tail (the three 2026-12-03
+    blowouts) while touching a small, mostly-already-extreme slice of
+    winners instead of a third of them. Framed explicitly as a
+    judgment call, not a fix — the owner may reasonably prefer leaving
+    it off entirely given how much the TP/SL distributions overlap.
+  - Verified: `python3 -m py_compile` on all four touched Python files;
+    a standalone `sl_delta()` smoke test confirming (a) default/no-cap
+    behavior is restored exactly, (b) the cap engages correctly when
+    explicitly passed, (c) an already-tight trade is unaffected either
+    way; `npm run build` clean (all 8 pages).
+
 - **2026-11-13 — Compare page tick-alignment + live exit-price bug,
   Signals page detail modal, Dashboard windowed Returns card, backtest
   Final Capital.** All committed together, owner-requested after

@@ -38,30 +38,71 @@ SL_FIXED_DELTA = {"BTC": 7.5 * 30, "ETH": 16.0 * 1}
 SL_FLOOR = {"BTC": 20.0, "ETH": 8.0}
 DEFAULT_ATR_MULTIPLIER = 1.8
 
-# ── Max leveraged SL loss cap (2026-12-03) ───────────────────────────────────
+# ── Max leveraged SL loss cap (2026-12-03, made opt-in 2026-12-05) ──────────
 # Both SL_FIXED_DELTA and the ATR-adaptive delta above are PRICE-UNIT
 # (dollar) distances, not percentages — so the same delta represents a
 # wildly different leveraged loss % depending on where price currently sits.
 # This was flagged as a risk in the 2026-11-23 audit (BTC trade #20 at
 # $80,813 lost -8.77% on SL; an identical $ delta at $62,049 lost -34.80%)
-# and has since gotten materially worse as BTC/ETH prices fell: real closed
+# and had gotten materially worse as BTC/ETH prices fell: real closed
 # trades on 2026-12-03 (ids 92/93/97) hit -41.6%/-42.8%/-52.0% on SL with
 # the SAME fixed/ATR deltas that produced single-digit-to-teens % losses
 # just weeks earlier at higher prices — confirmed from live signal history,
-# not a hypothesis. The owner's own proposed cap (BTC 17.5% / ETH 25%,
-# evaluated against the SL-hit drawdown distribution in the 2026-11-23
-# audit) sits comfortably above the "clean" (pre-price-drop) typical SL
-# distance for both symbols (then-observed median ~12-22%, mostly driven by
-# the handful of already-elevated readings) while completely eliminating
-# the 40%+ blowouts, so it can only tighten the tail, never the common
-# case — applied as a CEILING on sl_delta()'s returned price-unit distance
-# (never a floor), so a normal, already-tight SL distance is completely
-# unaffected. Applied identically in walkforward.py and live (both now pass
-# entry_price through to sl_delta()) so backtest and live stay in sync —
-# this does NOT touch the ATR/fixed-delta calculation itself or either
-# optimizer's search space (atr_mult stays a free parameter either side of
-# this cap), only clamps the rare case where that calculation would have
-# produced a distance this large relative to entry price.
+# not a hypothesis.
+#
+# 2026-12-03: shipped as an UNCONDITIONAL ceiling (BTC 17.5% / ETH 25%,
+# the owner's own previously-proposed values) applied automatically
+# whenever entry_price was passed, reasoning that a ceiling can only ever
+# shrink an already-planned SL distance, never enlarge one, so it "can't
+# introduce a new kind of loss, only cap existing ones."
+#
+# 2026-12-05 — REVERTED to opt-in, per explicit owner feedback: the new
+# Drawdown column on the Signals page (which shows this same SL-distance×
+# leverage figure for EVERY signal, not just SL-hit ones) revealed that a
+# large fraction of WINNING (closed_tp) trades also had wide SL distances
+# at entry — i.e. they were set up with room to breathe before reversing
+# to take-profit. A forced tight ceiling has no way to distinguish "this
+# wide stop is about to blow out" from "this wide stop is about to become
+# a winner" at entry time (no true MAE/intra-trade-excursion tracking
+# exists anywhere in the system, live or backtest), so clamping it
+# unconditionally risks converting a meaningful share of historical wins
+# into forced-smaller-stop losses — exactly the "reduce the winrate
+# drastically" risk the owner flagged, and NOT something the "ceiling can
+# only shrink, never enlarge" reasoning above actually ruled out (that
+# reasoning only shows the cap can't make a single trade's SL-hit loss
+# WORSE than the uncapped version — it says nothing about whether
+# tightening the stop changes whether SL or TP gets hit first).
+#
+# Quantified from the full closed-signal history (ids 3-102, 2026-12-05):
+#   BTC closed_tp (n=34): median 14.7%, mean 22.2%, p75 31.5%, p90 48.4%, max 52.1%
+#   BTC closed_sl (n=6):  median 22.7%, mean 25.8%, p75 38.9%, p90 45.5%, max 50.8%
+#   ETH closed_tp (n=50): median 16.8%, mean 20.9%, p75 28.3%, p90 39.3%, max 45.3%
+#   ETH closed_sl (n=8):  median 12.2%, mean 16.3%, p75 15.9%, p90 24.8%, max 41.5%
+# At the original 17.5%/25% values, 15/34 BTC winners and 17/50 ETH
+# winners (≈30-35%) had a wider-than-cap SL distance at entry — i.e. the
+# cap would have touched roughly a third of all winning trades, for
+# exactly zero certainty any of them would have survived with a tighter
+# stop. The closed_sl and closed_tp distributions overlap heavily at
+# every symbol (TP medians are actually BELOW the SL medians for BTC),
+# so no cap level cleanly separates "about to lose" from "about to win"
+# using SL-distance-at-entry alone — this is a real tradeoff, not a free
+# lunch, and the right value is a judgment call for the owner, not
+# something this ceiling should impose automatically.
+#
+# So: the cap is now OFF by default (None below == disabled, exact
+# pre-2026-12-03 behavior) and only applies when the caller explicitly
+# passes a `max_leveraged_pct` dict to sl_delta() (see its docstring) —
+# wired in live via a new `sl_max_leveraged_pct` kv setting, manually
+# configurable from Settings (GET/POST /api/sl-cap), defaulting to unset.
+# If/when the owner does want to turn it on, the data above suggests
+# starting well above the original 17.5/25% values to only trim the
+# genuine tail rather than the broad TP/SL overlap zone — e.g. BTC ~40-45%
+# / ETH ~40-45% clips just the worst SL blowouts (ids 97/92, and ETH's
+# id93 at 42.8%) while touching only 4-6 BTC winners and 1-5 ETH winners
+# (vs. 15/17 at the original values); BTC ~45% specifically clips only
+# id97 (52.0%) among SL losses and only 4 winners (all >50%, essentially
+# identical to id97's own distance) — see PLAN.md's 2026-12-05 entry for
+# the full per-threshold table this was derived from.
 SL_MAX_LEVERAGED_PCT = {"BTC": 0.175, "ETH": 0.25}
 
 # ── Profit-target early exit ─────────────────────────────────────────────────
@@ -152,20 +193,25 @@ def symbol_key(symbol: str) -> str:
 
 
 def sl_delta(symbol: str, atr: float = 0.0, atr_mult: Optional[float] = None,
-             entry_price: Optional[float] = None, leverage: float = LEVERAGE_DEFAULT) -> float:
+             entry_price: Optional[float] = None, leverage: float = LEVERAGE_DEFAULT,
+             max_leveraged_pct: Optional[dict] = None) -> float:
     """
     The stop-loss distance (in price units) from entry for `symbol`.
     ATR-adaptive when `atr` and `atr_mult` are supplied (and atr > 0);
     otherwise the fixed-dollar delta. Matches walkforward.py's
     `sl_price()` delta calculation exactly.
 
-    2026-12-03: when `entry_price` is supplied, the returned distance is
-    additionally capped so the resulting LEVERAGED loss can never exceed
-    SL_MAX_LEVERAGED_PCT[symbol] — see that constant's comment above for
-    why. `entry_price` is optional (defaults to no cap) only so this
-    function still works standalone/unit-tested without it; every real
-    caller (walkforward.py's sl_price(), p4_utils.py's
-    _calculate_sl_price()) always passes it.
+    2026-12-03/05: the returned distance can OPTIONALLY be capped so the
+    resulting LEVERAGED loss can never exceed a per-symbol ceiling — but
+    as of 2026-12-05 this is opt-in only (see SL_MAX_LEVERAGED_PCT's
+    comment above for why it's no longer automatic). Pass
+    `max_leveraged_pct` as a {"BTC": pct, "ETH": pct} dict to enable it
+    for this call (a symbol missing from the dict, or the dict itself
+    being None/empty, means "no cap for that call" — the previous
+    unconditional-whenever-entry_price-is-set behavior is gone).
+    `entry_price` alone no longer triggers any clamping by itself; it's
+    only used to convert `max_leveraged_pct` into a price-unit distance
+    when a cap IS supplied.
     """
     key = symbol_key(symbol)
     floor = SL_FLOOR[key]
@@ -173,9 +219,11 @@ def sl_delta(symbol: str, atr: float = 0.0, atr_mult: Optional[float] = None,
         delta = max(atr_mult * atr, floor)
     else:
         delta = SL_FIXED_DELTA[key]
-    if entry_price and entry_price > 0 and leverage > 0:
-        max_delta = entry_price * SL_MAX_LEVERAGED_PCT[key] / leverage
-        delta = min(delta, max_delta)
+    if max_leveraged_pct and entry_price and entry_price > 0 and leverage > 0:
+        cap_pct = max_leveraged_pct.get(key)
+        if cap_pct:
+            max_delta = entry_price * cap_pct / leverage
+            delta = min(delta, max_delta)
     return delta
 
 

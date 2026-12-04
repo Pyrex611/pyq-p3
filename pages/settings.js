@@ -62,6 +62,11 @@ export default function Settings() {
   const [ukfBypass, setUkfBypass] = useState(null);
   const [ukfBypassError, setUkfBypassError] = useState(null);
   const [ukfBypassBusy, setUkfBypassBusy] = useState(false);
+  const [slCap, setSlCap] = useState(null);
+  const [slCapError, setSlCapError] = useState(null);
+  const [slCapBusy, setSlCapBusy] = useState(false);
+  const [slCapBtcInput, setSlCapBtcInput] = useState("");
+  const [slCapEthInput, setSlCapEthInput] = useState("");
 
   useEffect(() => {
     try {
@@ -138,6 +143,18 @@ export default function Settings() {
     }
   }
 
+  async function loadSlCap() {
+    try {
+      const d = await apiGet("/sl-cap");
+      setSlCap(d);
+      setSlCapBtcInput(d.btc_max_leveraged_pct != null ? String(d.btc_max_leveraged_pct * 100) : "");
+      setSlCapEthInput(d.eth_max_leveraged_pct != null ? String(d.eth_max_leveraged_pct * 100) : "");
+      setSlCapError(null);
+    } catch (e) {
+      setSlCapError(e.message);
+    }
+  }
+
   useEffect(() => {
     apiGet("/config").then(setCfg).catch((e) => setCfgError(e.message));
     loadBaseline();
@@ -146,6 +163,7 @@ export default function Settings() {
     loadAnchor();
     loadSigTrigger();
     loadUkfBypass();
+    loadSlCap();
   }, []);
 
   async function updateUkfBypass(value) {
@@ -157,6 +175,41 @@ export default function Settings() {
       alert("Could not update UKF bypass setting: " + e.message);
     } finally {
       setUkfBypassBusy(false);
+    }
+  }
+
+  async function applySlCap(symbol) {
+    const raw = symbol === "BTC" ? slCapBtcInput : slCapEthInput;
+    const pct = parseFloat(raw);
+    if (raw === "" || isNaN(pct) || pct <= 0) {
+      alert("Enter a positive percentage (e.g. 40) before enabling the cap.");
+      return;
+    }
+    setSlCapBusy(true);
+    try {
+      const patch = symbol === "BTC"
+        ? { btc_max_leveraged_pct: pct / 100, btc_enabled: true }
+        : { eth_max_leveraged_pct: pct / 100, eth_enabled: true };
+      await apiPost("/sl-cap", patch);
+      await loadSlCap();
+    } catch (e) {
+      alert("Could not update SL cap setting: " + e.message);
+    } finally {
+      setSlCapBusy(false);
+    }
+  }
+
+  async function disableSlCap(symbol) {
+    setSlCapBusy(true);
+    try {
+      const patch = symbol === "BTC" ? { btc_enabled: false } : { eth_enabled: false };
+      await apiPost("/sl-cap", patch);
+      if (symbol === "BTC") setSlCapBtcInput(""); else setSlCapEthInput("");
+      await loadSlCap();
+    } catch (e) {
+      alert("Could not update SL cap setting: " + e.message);
+    } finally {
+      setSlCapBusy(false);
     }
   }
 
@@ -468,6 +521,59 @@ export default function Settings() {
                 ON (fresh)
               </button>
             </div>
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <h3>Max SL Loss Cap (per symbol)</h3>
+        <p className="hint" style={{ marginTop: -4 }}>
+          sl_delta() computes the stop distance in raw $ terms (fixed or ATR-adaptive), which is
+          blind to the current price level — the same $ delta is a much bigger leveraged loss % when
+          price is lower. Shipped 2026-12-03 as an automatic ceiling (BTC 17.5% / ETH 25%), then
+          <strong> reverted to opt-in on 2026-12-05</strong>: the Signals page&apos;s Drawdown column showed
+          roughly a third of WINNING (TP) trades also had wide SL distances at entry, so a forced tight
+          cap risked converting future wins into losses, not just trimming SL blowouts. <strong>Disabled
+          (blank) is the default</strong> — exact pre-2026-12-03 behavior, no cap at all. Set a value and
+          click Enable only when you want to manually cap the max leveraged loss a single SL hit can
+          produce; it can only ever shrink an already-planned stop, never widen one. Based on the
+          closed-trade history (ids 3-102): the original 17.5%/25% values touched ~30-35% of TP winners
+          for each SL blowout avoided — values around <strong>40-45%</strong> for both symbols trim just the
+          worst blowouts (the 2026-12-03 -52%/-43%/-42% closes) while only touching a handful of winners.
+        </p>
+        {slCapError && <div className="banner error">Could not load ({slCapError}).</div>}
+        {slCap && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {[
+              { key: "BTC", input: slCapBtcInput, setInput: setSlCapBtcInput, value: slCap.btc_max_leveraged_pct },
+              { key: "ETH", input: slCapEthInput, setInput: setSlCapEthInput, value: slCap.eth_max_leveraged_pct },
+            ].map(({ key, input, setInput, value }) => (
+              <div key={key} style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={{ fontSize: 13, color: "var(--text-muted)", minWidth: 50 }}>{key}:</span>
+                <input
+                  className="mono"
+                  style={{ background: "var(--bg)", color: "var(--text)", border: "1px solid var(--border)", borderRadius: 6, padding: "6px 10px", width: 90 }}
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  placeholder="disabled"
+                  value={input}
+                  disabled={slCapBusy}
+                  onChange={(e) => setInput(e.target.value)}
+                />
+                <span style={{ fontSize: 12, color: "var(--text-faint)" }}>% max leveraged loss</span>
+                <button type="button" className="btn" disabled={slCapBusy} onClick={() => applySlCap(key)}>
+                  {value != null ? "Update" : "Enable"}
+                </button>
+                {value != null && (
+                  <>
+                    <span style={{ fontSize: 12, color: "var(--green)" }}>ACTIVE ({(value * 100).toFixed(1)}%)</span>
+                    <button type="button" className="btn" disabled={slCapBusy} onClick={() => disableSlCap(key)}>Disable</button>
+                  </>
+                )}
+                {value == null && <span style={{ fontSize: 12, color: "var(--text-faint)" }}>no cap</span>}
+              </div>
+            ))}
           </div>
         )}
       </div>
