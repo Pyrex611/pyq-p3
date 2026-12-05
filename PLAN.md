@@ -1847,6 +1847,61 @@ here before moving on, even if you also wrote it up elsewhere.
 
 ## Done (newest first)
 
+- **2026-12-05, third pass — chronological per-minute bar walk, replacing
+  the aggregate-window fill/exit checks shipped in the second pass.**
+  Owner follow-up, directly after confirming the fill-validation fix was
+  working in production (ids 144/145/147 showed real multi-hour
+  opened_at→filled_at gaps): *"could the system not use minute-level
+  data to confirm the fill instead of hourly data. then rather than
+  checking whether TP/SL first, we will accurately pinpoint which
+  actually hit first."*
+  - **Clarified for the record**: the data fetched was already real
+    1-minute resolution (`TimeFrame.Minute`, unchanged across all of
+    this) — "hourly" wasn't accurate, but the complaint's substance was
+    right: `_fetch_bar_extremes_since()` collapsed that whole per-minute
+    window into one aggregate (max-high, min-low) pair, which could only
+    tell you a threshold was crossed SOMEWHERE in the window, never
+    which one or when — exactly the gap that produced signal #147's
+    near-instant fill→close report in the second pass (fill detected and
+    TP confirmed in the same tick, both using the same two aggregate
+    numbers, with no way to tell they hadn't actually happened hours
+    apart).
+  - **`_fetch_bars_since()`** (pyq_p4.py, new) returns the raw per-minute
+    bars dataframe itself (sorted chronologically), not an aggregate —
+    `_fetch_bar_extremes_since()` is kept only as a thin wrapper for the
+    degraded-fallback path (bars fetch failure).
+  - **`_first_fill_bar_time()`** (new) walks that dataframe and returns
+    the exact minute price first reached the Limit entry — `_check_
+    pending_fills()` now stamps `filled_at` with this real fill minute
+    instead of "the tick that happened to notice it."
+  - **`_walk_signal_exit()`** (new) walks the dataframe bar-by-bar from
+    `filled_at` and returns the FIRST bar where SL, TP, or the
+    profit-target early exit fires — true chronological precedence
+    across all three exit mechanisms (previously two separate
+    aggregate-window passes layered on top of each other: SL/TP over the
+    whole window, then profit-target over the whole window as a
+    fallback). Within a single 1-minute bar where SL and TP both fall in
+    its range — the one case that still can't be resolved any finer —
+    SL wins, matching walkforward.py's validated pessimistic tie-break.
+    **This also fixes the tie-break inconsistency flagged (not fixed) in
+    the second pass**, where the old aggregate check tried TP before SL.
+  - **Funding/duration accuracy, as a direct consequence of having real
+    timestamps now**: `net_outcome_pct()`'s funding-cost window now runs
+    from the real `filled_at` (previously `opened_at` — generation time,
+    which could be hours before a Limit order actually filled,
+    overcounting funding) to the real pinpointed exit bar's timestamp
+    (previously "now," the tick-detection instant, which could lag the
+    real exit by up to a full cron cycle). `update_signal_outcome()`
+    gained an optional `closed_at_iso` so the stored `closed_at` itself
+    reflects the real exit bar, not the detection tick.
+  - Verified: an isolated unit test (no heavy SDK imports — the pure
+    walk functions re-implemented from the committed source and
+    exercised directly) covering fill-pinpointing, TP-before-SL and
+    SL-before-TP chronological ordering, the same-bar SL-wins tie-break,
+    SELL-side mirroring, and the still-open/no-false-positive case — all
+    passing; `python3 -m py_compile` on both touched files; `npm run
+    build` clean (all 8 pages).
+
 - **2026-12-05, second pass — Limit-order fill-validation bug: fabricated
   "instant TP" closes on signals that likely never actually filled.**
   Owner report, from the Telegram bot directly: a SELL Limit signal at

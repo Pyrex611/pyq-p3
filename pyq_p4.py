@@ -1178,22 +1178,26 @@ def _log_signal_close(sig: Optional[dict], status: str, outcome_price: float, re
         logger.warning(f"update_signal_outcome failed (non-fatal): {e}")
 
 
-def _fetch_bar_extremes_since(alpaca_symbol: str, since_iso: Optional[str],
-                                fallback_high: float, fallback_low: float) -> tuple:
-    """Returns (highest high, lowest low) across every 1-minute bar from
-    `since_iso` to now, so a TP/SL check isn't limited to the single
-    instant this cron tick happens to run at.
+def _fetch_bars_since(alpaca_symbol: str, since_iso: Optional[str]) -> Optional["pd.DataFrame"]:
+    """Returns the raw per-minute bars (high/low/…, sorted chronologically
+    ascending) from `since_iso` to now, or None if `since_iso` is falsy,
+    the fetch fails, or no bars are returned.
 
-    2026-10-25: added alongside _check_signal_only_closes() once it
-    became clear GitHub Actions' real tick cadence is ~2-5 hours, not
-    the intended 5 minutes (PLAN.md's 2026-10-25 entry) — checking only
-    the current 1-minute bar would miss almost every TP/SL crossing that
-    happened in between ticks. Falls back to the single current bar's
-    high/low (the values the caller already fetched) on any error, so a
-    history-fetch failure degrades to the old single-bar behavior rather
-    than blocking the close-check entirely."""
+    2026-12-05 (owner request: "could the system not use minute-level
+    data to confirm the fill... rather than checking whether TP/SL
+    first, we will accurately pinpoint which actually hit first") — this
+    replaces the old _fetch_bar_extremes_since()'s approach of
+    collapsing the whole window into one aggregate (max-high, min-low)
+    pair, which could tell you SOMETHING crossed a threshold somewhere
+    in the window but never which one, or when. The data was already
+    1-minute resolution (TimeFrame.Minute, unchanged) — the lost
+    precision was from aggregating it, not from the granularity it was
+    fetched at. Callers that need an exact first-touch/first-hit walk
+    (see _first_fill_bar_time()/_walk_signal_exit() below) use this
+    directly; _fetch_bar_extremes_since() below is kept as a thin
+    aggregate wrapper for the degraded fallback path only."""
     if not since_iso:
-        return fallback_high, fallback_low
+        return None
     try:
         since_dt = datetime.fromisoformat(since_iso)
         if since_dt.tzinfo is None:
@@ -1209,11 +1213,92 @@ def _fetch_bar_extremes_since(alpaca_symbol: str, since_iso: Optional[str],
         if isinstance(df.index, pd.MultiIndex):
             df = df.xs(alpaca_symbol, level="symbol")
         if df is None or df.empty:
-            return fallback_high, fallback_low
-        return float(df["high"].max()), float(df["low"].min())
+            return None
+        return df.sort_index()
     except Exception as e:
-        logger.warning(f"_fetch_bar_extremes_since ({alpaca_symbol}): {e} — using current bar only.")
+        logger.warning(f"_fetch_bars_since ({alpaca_symbol}): {e}")
+        return None
+
+
+def _fetch_bar_extremes_since(alpaca_symbol: str, since_iso: Optional[str],
+                                fallback_high: float, fallback_low: float) -> tuple:
+    """Legacy aggregate (highest high, lowest low) across every 1-minute
+    bar from `since_iso` to now — kept only as the degraded-fallback path
+    for callers below when a true chronological walk isn't available
+    (e.g. the bars fetch itself failed). See _fetch_bars_since()'s
+    docstring for why the real check-functions no longer use this
+    directly. Falls back to the single current bar's high/low (the
+    values the caller already fetched) on any error."""
+    df = _fetch_bars_since(alpaca_symbol, since_iso)
+    if df is None:
         return fallback_high, fallback_low
+    return float(df["high"].max()), float(df["low"].min())
+
+
+def _first_fill_bar_time(df, side: str, entry: float) -> Optional[str]:
+    """Walks `df` (chronological per-minute bars) and returns the ISO
+    timestamp of the FIRST bar whose range actually reaches `entry`
+    (BUY: bar low <= entry; SELL: bar high >= entry) — i.e. the real
+    minute the market would have filled this Limit order, not merely
+    "yes, it happened somewhere in the window." Returns None if no bar
+    in `df` qualifies yet (still pending)."""
+    if df is None or df.empty:
+        return None
+    mask = (df["low"] <= entry) if side == "BUY" else (df["high"] >= entry)
+    hits = df[mask]
+    if hits.empty:
+        return None
+    ts = hits.index[0]
+    return ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+
+
+def _walk_signal_exit(df, side: str, entry: float, tp: float, sl: float,
+                       qty: Optional[float], entry_capital: Optional[float], symbol: str):
+    """Walks `df` (chronological per-minute bars since the signal was
+    actually FILLED) bar by bar and returns (hit_price, status, exit_leg,
+    exit_ts_iso) for the FIRST bar where the position would have
+    exited — whichever of SL, TP, or the profit-target early exit
+    (profit_target_threshold(), ported from walkforward.py 2026-11-25)
+    comes first chronologically, rather than aggregating the whole
+    window into one high/low and checking "did TP cross OR did SL
+    cross" with an arbitrary priority between the two (2026-12-05 owner
+    request: "pinpoint which actually hit first").
+
+    Within a single bar where SL and TP are BOTH within its [low, high]
+    range — can't be resolved any finer at 1-minute granularity — SL
+    wins: the same pessimistic tie-break walkforward.py's validated
+    reference uses for a same-bar ambiguity. This also fixes the
+    previously-flagged inconsistency where this file's old aggregate
+    check tried TP before SL, the opposite of walkforward's convention.
+
+    Returns (None, None, None, None) if nothing has fired yet (still
+    open) or df is empty/None."""
+    if df is None or df.empty:
+        return None, None, None, None
+    best_favorable = entry
+    for ts, bar in df.iterrows():
+        bar_high, bar_low = float(bar["high"]), float(bar["low"])
+        if side == "BUY":
+            sl_hit, tp_hit = bar_low <= sl, bar_high >= tp
+            best_favorable = max(best_favorable, bar_high)
+        else:
+            sl_hit, tp_hit = bar_high >= sl, bar_low <= tp
+            best_favorable = min(best_favorable, bar_low)
+        ts_iso = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+        if sl_hit:
+            return sl, "closed_sl", "SL", ts_iso
+        if tp_hit:
+            return tp, "closed_tp", "TP", ts_iso
+        if qty and entry_capital:
+            try:
+                threshold = signal_math.profit_target_threshold(symbol, qty, entry, LEVERAGE)
+            except Exception:
+                threshold = None
+            if threshold is not None:
+                pnl_check = signal_math.compute_profit(side.capitalize(), entry, best_favorable, qty)
+                if pnl_check >= threshold:
+                    return best_favorable, "closed_tp", "MARKET", ts_iso
+    return None, None, None, None
 
 
 # How long a Limit signal is allowed to sit unfilled before being given up
@@ -1280,22 +1365,28 @@ def _check_pending_fills(symbol: str, bar_high: float, bar_low: float) -> None:
                 logger.warning(f"_check_pending_fills ({symbol}): expire failed (non-fatal): {e}")
             continue
 
-        # Aggregate high/low since generation is sufficient here (unlike
-        # the TP/SL check, we don't need to know WHEN within that window
-        # the fill happened to a finer resolution — mark_signal_filled()
-        # below stamps the detection moment as filled_at regardless, and
-        # that's what anchors the next, more precise TP/SL scan).
-        high_since, low_since = _fetch_bar_extremes_since(
-            alpaca_symbol, opened_at, bar_high, bar_low
-        )
-
-        filled = (low_since <= entry) if side == "BUY" else (high_since >= entry)
-        if not filled:
+        # 2026-12-05 — walk real per-minute bars in chronological order to
+        # find the EXACT minute price first reached entry, rather than
+        # aggregating the whole window into one high/low (which could
+        # only tell you a touch happened SOMEWHERE in the window, not
+        # when) — this is what makes filled_at a true fill time instead
+        # of just "the tick that happened to notice it," and is what lets
+        # the exit-check below start its own walk from the right place.
+        df = _fetch_bars_since(alpaca_symbol, opened_at)
+        if df is not None:
+            fill_ts = _first_fill_bar_time(df, side, entry)
+        else:
+            # Bars fetch failed — degrade to checking just this tick's
+            # current bar directly (same fallback _fetch_bar_extremes_since()
+            # used to provide), rather than blocking the fill-check entirely.
+            filled_now = (bar_low <= entry) if side == "BUY" else (bar_high >= entry)
+            fill_ts = datetime.now(timezone.utc).isoformat() if filled_now else None
+        if fill_ts is None:
             continue
 
         try:
-            state_store.mark_signal_filled(row["id"])
-            logger.info(f"[PENDING-FILL] {symbol} signal #{row['id']} filled @ {entry}.")
+            state_store.mark_signal_filled(row["id"], fill_ts)
+            logger.info(f"[PENDING-FILL] {symbol} signal #{row['id']} filled @ {entry} (at {fill_ts}).")
             guard.add_alert_to_queue(
                 f"✅ {symbol} {side} Limit order #{row['id']} filled @ {entry}."
             )
@@ -1369,47 +1460,44 @@ def _check_signal_only_closes(symbol: str, bar_high: float, bar_low: float) -> N
         # filled_at falls back to opened_at only for pre-2026-12-05 rows
         # that predate the column (always a Market fill, so they were
         # always the same instant anyway).
-        high_since, low_since = _fetch_bar_extremes_since(
-            alpaca_symbol, row.get("filled_at") or row.get("opened_at"), bar_high, bar_low
-        )
-
-        hit_price = None
-        status = None
-        exit_leg = None
-        if side == "BUY":
-            if high_since >= tp:
-                hit_price, status, exit_leg = tp, "closed_tp", "TP"
-            elif low_since <= sl:
-                hit_price, status, exit_leg = sl, "closed_sl", "SL"
-        else:  # SELL
-            if low_since <= tp:
-                hit_price, status, exit_leg = tp, "closed_tp", "TP"
-            elif high_since >= sl:
-                hit_price, status, exit_leg = sl, "closed_sl", "SL"
-
-        # 2026-11-25 — walkforward's profit-target early exit, ported in.
-        # A full live-vs-backtest audit found this mechanism was entirely
-        # absent here: walkforward.py's paper_trade_day() checks SL/TP
-        # first (above), and ONLY IF NEITHER HAS HIT, closes early via
-        # MARKET once unrealized PnL (at the bar's best-so-far favorable
-        # price) crosses profit_target_threshold() — the same shared
-        # function already used by both optimizers. Without this, live
-        # positions ran to full TP/SL every time, never taking the
-        # smaller, earlier, far-more-frequent profit-target exits that
-        # dominate walkforward's own reported win distribution (see the
-        # 2026-11-23 audit doc's Finding 5 — BTC's ~3.3% median "TP" win
-        # is actually this mechanism, not a real TP-price hit).
+        #
+        # 2026-12-05, second pass (owner request: "use minute-level data
+        # to confirm the fill... rather than checking whether TP/SL
+        # first, accurately pinpoint which actually hit first") — walks
+        # real per-minute bars in chronological order via
+        # _walk_signal_exit() instead of aggregating the whole window
+        # into one high/low and checking "did TP cross OR did SL cross."
+        # This also folds in the profit-target early-exit check (just
+        # below, previously a separate aggregate-window fallback pass)
+        # as part of the SAME chronological walk, so all three exit
+        # mechanisms are now compared in true bar-by-bar order rather
+        # than two separate whole-window aggregates layered on top of
+        # each other.
+        since_iso = row.get("filled_at") or row.get("opened_at")
         qty = row.get("qty")
         entry_capital = row.get("entry_capital")
-        if status is None and qty and entry_capital:
-            best_favorable = high_since if side == "BUY" else low_since
-            pnl_check = signal_math.compute_profit(side.capitalize(), entry, best_favorable, qty)
-            try:
-                threshold = signal_math.profit_target_threshold(symbol, qty, entry, LEVERAGE)
-            except Exception:
-                threshold = None
-            if threshold is not None and pnl_check >= threshold:
-                hit_price, status, exit_leg = best_favorable, "closed_tp", "MARKET"
+        df = _fetch_bars_since(alpaca_symbol, since_iso)
+        exit_ts = None
+        if df is not None:
+            hit_price, status, exit_leg, exit_ts = _walk_signal_exit(
+                df, side, entry, tp, sl, qty, entry_capital, symbol
+            )
+        else:
+            # Bars fetch failed — degrade to this tick's current bar only
+            # (same fallback _fetch_bar_extremes_since() used to provide),
+            # SL checked first to match the chronological walk's own
+            # pessimistic tie-break above.
+            hit_price = status = exit_leg = None
+            if side == "BUY":
+                if bar_low <= sl:
+                    hit_price, status, exit_leg = sl, "closed_sl", "SL"
+                elif bar_high >= tp:
+                    hit_price, status, exit_leg = tp, "closed_tp", "TP"
+            else:
+                if bar_high >= sl:
+                    hit_price, status, exit_leg = sl, "closed_sl", "SL"
+                elif bar_low <= tp:
+                    hit_price, status, exit_leg = tp, "closed_tp", "TP"
 
         if status is None:
             continue
@@ -1418,16 +1506,25 @@ def _check_signal_only_closes(symbol: str, bar_high: float, bar_low: float) -> N
         # audit as above — SIGNAL_ONLY_MODE fills were previously
         # completely frictionless, structurally overstating returns
         # relative to walkforward's own net-of-friction numbers).
+        # 2026-12-05: funding now accrues from the real fill (filled_at),
+        # not from signal generation, and closed_at is the actual
+        # pinpointed exit bar's timestamp (falling back to "now" only when
+        # the chronological walk wasn't available) — both were previously
+        # using the wrong/approximate instant, overstating the funding
+        # window and holding duration for any Limit order that waited a
+        # while to fill.
+        closed_at_iso = exit_ts or datetime.now(timezone.utc).isoformat()
         if qty and entry_capital:
             pnl_pct = signal_math.net_outcome_pct(
                 side.capitalize(), entry, hit_price, exit_leg, qty, entry_capital,
-                opened_at=row.get("opened_at"), closed_at=datetime.now(timezone.utc).isoformat(),
+                opened_at=since_iso, closed_at=closed_at_iso,
             )
         else:
             pnl_pct = signal_math.outcome_pct(side.capitalize(), entry, hit_price)
         try:
             state_store.update_signal_outcome(
                 row["id"], status, outcome_price=hit_price, realized_pnl_pct=pnl_pct,
+                closed_at_iso=closed_at_iso,
             )
             logger.info(
                 f"[SIGNAL-ONLY] {symbol} signal #{row['id']} {status} ({exit_leg}) @ {hit_price} "

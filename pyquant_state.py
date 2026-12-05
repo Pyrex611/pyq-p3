@@ -874,6 +874,7 @@ def update_signal_outcome(
     outcome_price: Optional[float] = None,
     realized_pnl: Optional[float] = None,
     realized_pnl_pct: Optional[float] = None,
+    closed_at_iso: Optional[str] = None,
 ) -> None:
     """Marks a signal closed (status e.g. "closed_tp"/"closed_sl"/"closed_manual").
 
@@ -882,15 +883,24 @@ def update_signal_outcome(
     alongside the original dollar-based realized_pnl rather than
     replacing it, since realized_pnl is still meaningful in paper/live
     mode (a real wallet-balance delta) and some callers only have one of
-    the two figures available."""
-    now = datetime.now(timezone.utc).isoformat()
+    the two figures available.
+
+    `closed_at_iso` (2026-12-05, chronological exit pinpointing — owner
+    request to use minute-level data to find exactly which of TP/SL hit
+    first rather than an aggregate check over the whole window): when
+    pyq_p4.py's _walk_signal_exit() has walked real per-minute bars and
+    found the exact bar the exit happened in, it passes that bar's own
+    timestamp here instead of leaving this to default to "now" (the tick
+    that merely noticed it) — so closed_at reflects when the trade
+    actually closed, not when this best-effort check happened to run."""
+    now = closed_at_iso or datetime.now(timezone.utc).isoformat()
     try:
         if _using_postgres():
             with _pg_conn().cursor() as cur:
                 cur.execute(
                     "UPDATE pyquant_signals SET status=%s, outcome_price=%s, "
-                    "realized_pnl=%s, realized_pnl_pct=%s, closed_at=now() WHERE id=%s",
-                    (status, outcome_price, realized_pnl, realized_pnl_pct, signal_id),
+                    "realized_pnl=%s, realized_pnl_pct=%s, closed_at=%s WHERE id=%s",
+                    (status, outcome_price, realized_pnl, realized_pnl_pct, now, signal_id),
                 )
             return
         with _lock, _sqlite_conn() as conn:
