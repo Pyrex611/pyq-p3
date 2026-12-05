@@ -150,6 +150,8 @@ main { padding: 24px; flex: 1 1 auto; }
 .pill.closed_tp { background: #132417; color: #6fd99a; border: 1px solid #1c3b24; }
 .pill.closed_sl { background: #2E1617; color: #ff9a92; border: 1px solid #4D2123; }
 .pill.closed_manual { background: #2B2618; color: #e0d27a; border: 1px solid #483F25; }
+.pill.pending_fill { background: #1B2430; color: #8ab4e0; border: 1px solid #263447; }
+.pill.expired_unfilled { background: #201F22; color: #8a8690; border: 1px solid #332F36; }
 
 .side-buy { color: var(--green); font-weight: 600; }
 .side-sell { color: var(--red); font-weight: 600; }

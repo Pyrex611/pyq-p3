@@ -1041,9 +1041,13 @@ def get_dashboard():
             return True
 
     open_signals = [s for s in state_store.list_signals(status="open", limit=50) if _after_baseline(s)]
+    # 2026-12-05: "closed_" prefix match, not "anything but open" — a
+    # 'pending_fill' (Limit order not yet confirmed filled) or
+    # 'expired_unfilled' row never actually traded. See
+    # pyquant_state.log_signal()'s order_type docstring.
     recent_closed = [
         s for s in state_store.list_signals(limit=50)
-        if s["status"] not in ("open",) and _after_baseline(s)
+        if (s["status"] or "").startswith("closed_") and _after_baseline(s)
     ][:10]
     runs = state_store.list_runs(limit=1)
     # 2026-10-25 (PnL-by-percentage): a summed dollar PnL is meaningless
@@ -1058,7 +1062,7 @@ def get_dashboard():
     perf = state_store.compute_live_performance(since=baseline, limit=200)
     closed_recent_all = [
         s for s in state_store.list_signals(limit=200)
-        if s["status"] not in ("open",) and _after_baseline(s)
+        if (s["status"] or "").startswith("closed_") and _after_baseline(s)
     ]
     realized_pnl_30 = sum((s.get("realized_pnl") or 0.0) for s in closed_recent_all)
     # Signal-visibility audit (2026-10-19/20): include a thin heartbeat

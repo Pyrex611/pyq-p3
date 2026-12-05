@@ -957,8 +957,10 @@ def simulate_signal_entry(signal: dict, trade_val: float):
         qty = 0.0
     signal["qty"] = qty
 
-    logger.info(f"[SIGNAL-ONLY] {symbol} {order_side} {signal['order_type']} @ {entry_price} "
-                f"— simulated entry, no exchange call made.")
+    order_type = signal.get("order_type")
+    is_pending = (order_type == "Limit")
+    logger.info(f"[SIGNAL-ONLY] {symbol} {order_side} {order_type} @ {entry_price} "
+                f"— simulated {'pending-fill ' if is_pending else ''}entry, no exchange call made.")
 
     try:
         signal["state_signal_id"] = state_store.log_signal(
@@ -971,6 +973,7 @@ def simulate_signal_entry(signal: dict, trade_val: float):
             entry_capital=trade_val,
             expected_max_loss=signal.get("expected_max_loss"),
             mode="simulated",
+            order_type=order_type,
         )
     except Exception as e:
         logger.warning(f"simulate_signal_entry: log_signal failed (non-fatal): {e}")
@@ -985,11 +988,27 @@ def simulate_signal_entry(signal: dict, trade_val: float):
     # (simulate_signal_entry(), what's actually in use today per .env) —
     # see signal_executor() for the real-order-mode counterpart, alerted
     # the same way just below its own log_signal() call.
+    #
+    # 2026-12-05 — a Limit order's entry_price hasn't actually traded yet
+    # (that's what makes it Limit, not Market — see generate_signal()'s
+    # order_type logic); the alert now says so explicitly, rather than
+    # the previous wording that implied an immediate fill. A separate
+    # "✅ ... filled @ ..." alert fires later, from _check_pending_fills(),
+    # once the market is actually observed to have reached entry_price —
+    # see pyquant_state.log_signal()'s order_type docstring for the
+    # incident (a fabricated instant "TP hit" on an order that likely
+    # never filled) this whole mechanism was built to fix.
     try:
-        guard.add_alert_to_queue(
-            f"📈 {symbol} {order_side} signal ({signal.get('order_type', '?')}) "
-            f"@ {entry_price} — SL {signal.get('sl_price')} / TP {signal.get('tp_price')}"
-        )
+        if is_pending:
+            guard.add_alert_to_queue(
+                f"🕐 {symbol} {order_side} Limit order placed (awaiting fill) @ {entry_price} "
+                f"— SL {signal.get('sl_price')} / TP {signal.get('tp_price')}"
+            )
+        else:
+            guard.add_alert_to_queue(
+                f"📈 {symbol} {order_side} signal ({order_type or '?'}) "
+                f"@ {entry_price} — SL {signal.get('sl_price')} / TP {signal.get('tp_price')}"
+            )
     except Exception as e:
         logger.warning(f"simulate_signal_entry: Telegram alert failed (non-fatal): {e}")
 
@@ -1197,6 +1216,93 @@ def _fetch_bar_extremes_since(alpaca_symbol: str, since_iso: Optional[str],
         return fallback_high, fallback_low
 
 
+# How long a Limit signal is allowed to sit unfilled before being given up
+# on (see expire_unfilled_signal()'s docstring). Generous relative to the
+# hourly signal-generation cadence and the UKF's once-daily retrain, but
+# short enough that a stale, long-since-irrelevant prediction doesn't sit
+# open indefinitely.
+_PENDING_FILL_TIMEOUT = timedelta(hours=24)
+
+
+def _check_pending_fills(symbol: str, bar_high: float, bar_low: float) -> None:
+    """2026-12-05 — the fill-validation half of the Limit-order fix (see
+    pyquant_state.log_signal()'s order_type docstring for the full
+    incident). A signal logged with order_type='Limit' starts life at
+    status='pending_fill': its entry_price is, by construction (see
+    generate_signal()'s order_type logic), a level the market hadn't
+    reached yet at generation time, so it must NOT be treated as already
+    filled. This runs every tick, same cadence/data source as
+    _check_signal_only_closes(), and transitions a row to 'open' (via
+    mark_signal_filled()) the first time price is actually observed to
+    have reached entry_price — only from THAT moment does
+    _check_signal_only_closes()'s TP/SL scan window start, which is what
+    prevents crediting a close for price action that happened before any
+    real fill (the exact bug behind the owner's #138/#139 report: a
+    Limit entry ~5-10% away from the actual market price, "filled"
+    instantly, then "TP hit" minutes later using price history that had
+    already been past both levels the whole time)."""
+    try:
+        pending_rows = state_store.list_signals(symbol=symbol, status="pending_fill", limit=50)
+    except Exception as e:
+        logger.warning(f"_check_pending_fills ({symbol}): list_signals failed: {e}")
+        return
+
+    alpaca_symbol = "BTC/USD" if "BTC" in symbol else "ETH/USD"
+    now = datetime.now(timezone.utc)
+
+    for row in pending_rows:
+        if row.get("mode") != "simulated":
+            continue
+        side = (row.get("side") or "").upper()
+        entry = row.get("entry_price")
+        if entry is None or side not in ("BUY", "SELL"):
+            continue
+
+        opened_at = row.get("opened_at")
+        try:
+            opened_dt = datetime.fromisoformat(opened_at) if opened_at else None
+            if opened_dt and opened_dt.tzinfo is None:
+                opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            opened_dt = None
+
+        if opened_dt and (now - opened_dt) > _PENDING_FILL_TIMEOUT:
+            try:
+                state_store.expire_unfilled_signal(row["id"])
+                logger.info(
+                    f"[PENDING-FILL] {symbol} signal #{row['id']} expired unfilled after "
+                    f"{_PENDING_FILL_TIMEOUT} — entry {entry} never traded."
+                )
+                guard.add_alert_to_queue(
+                    f"⌛ {symbol} Limit signal #{row['id']} expired unfilled (entry {entry} never traded)."
+                )
+            except Exception as e:
+                logger.warning(f"_check_pending_fills ({symbol}): expire failed (non-fatal): {e}")
+            continue
+
+        # Aggregate high/low since generation is sufficient here (unlike
+        # the TP/SL check, we don't need to know WHEN within that window
+        # the fill happened to a finer resolution — mark_signal_filled()
+        # below stamps the detection moment as filled_at regardless, and
+        # that's what anchors the next, more precise TP/SL scan).
+        high_since, low_since = _fetch_bar_extremes_since(
+            alpaca_symbol, opened_at, bar_high, bar_low
+        )
+
+        filled = (low_since <= entry) if side == "BUY" else (high_since >= entry)
+        if not filled:
+            continue
+
+        try:
+            state_store.mark_signal_filled(row["id"])
+            logger.info(f"[PENDING-FILL] {symbol} signal #{row['id']} filled @ {entry}.")
+            guard.add_alert_to_queue(
+                f"✅ {symbol} {side} Limit order #{row['id']} filled @ {entry}."
+            )
+        except Exception as e:
+            logger.warning(f"_check_pending_fills ({symbol}): mark_signal_filled failed (non-fatal): {e}")
+
+
 def _check_signal_only_closes(symbol: str, bar_high: float, bar_low: float) -> None:
     """SIGNAL_ONLY_MODE close-check, driven entirely by the state store
     instead of this process's in-memory trackers (btc_ordered_signal/
@@ -1252,12 +1358,19 @@ def _check_signal_only_closes(symbol: str, bar_high: float, bar_low: float) -> N
         if tp is None or sl is None or entry is None or side not in ("BUY", "SELL"):
             continue
 
-        # Scan every bar since this signal opened, not just the instant
-        # this tick happens to run at — see _fetch_bar_extremes_since()'s
-        # docstring for why that matters given this project's real cron
-        # cadence.
+        # Scan every bar since this signal was actually FILLED, not just
+        # the instant this tick happens to run at — see
+        # _fetch_bar_extremes_since()'s docstring for why that matters
+        # given this project's real cron cadence. 2026-12-05: filled_at,
+        # never opened_at — for a Limit order those can be hours apart
+        # (see _check_pending_fills()), and scanning from opened_at would
+        # re-introduce the exact bug this was built to fix, crediting a
+        # close for price action that happened before the real fill.
+        # filled_at falls back to opened_at only for pre-2026-12-05 rows
+        # that predate the column (always a Market fill, so they were
+        # always the same instant anyway).
         high_since, low_since = _fetch_bar_extremes_since(
-            alpaca_symbol, row.get("opened_at"), bar_high, bar_low
+            alpaca_symbol, row.get("filled_at") or row.get("opened_at"), bar_high, bar_low
         )
 
         hit_price = None
@@ -2265,7 +2378,15 @@ def one_minute_task():
             # incident) for why this runs alongside, not instead of, the
             # legacy in-memory tracker below.
             if SIGNAL_ONLY_MODE:
-                _check_signal_only_closes("BTCUSDT" if "BTC" in i else "ETHUSDT", hhigh, llow)
+                _sym = "BTCUSDT" if "BTC" in i else "ETHUSDT"
+                # 2026-12-05 — must run BEFORE _check_signal_only_closes()
+                # so a signal that just became fillable this very tick
+                # gets its filled_at stamped before the close-check (which
+                # only looks at status='open' rows) ever sees it; the two
+                # can never double-process the same row in one tick since
+                # a row is in exactly one of pending_fill/open at a time.
+                _check_pending_fills(_sym, hhigh, llow)
+                _check_signal_only_closes(_sym, hhigh, llow)
 
             # PositionGuard virtual TP/SL safeguard
             if guard and guard.monitored_orders:

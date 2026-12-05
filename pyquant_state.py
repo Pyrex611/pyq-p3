@@ -199,6 +199,30 @@ def _bootstrap_postgres(conn) -> None:
         # exclude it from win-rate/avg-return/trade-count math. Decided
         # by log_signal() itself at insert time (see its docstring).
         cur.execute("ALTER TABLE pyquant_signals ADD COLUMN IF NOT EXISTS is_ghosted BOOLEAN NOT NULL DEFAULT FALSE")
+        # 2026-12-05 — Limit-fill validation (owner report: Telegram showed
+        # a Limit signal declared filled, then a TP close ~5 minutes later,
+        # which turned out to be impossible — the market price at signal
+        # time was nowhere near either the entry or TP level, confirmed via
+        # live diagnostics on real signals #138/#139). Root cause:
+        # simulate_signal_entry() logged every signal as status='open'
+        # (i.e. already filled) at entry_price immediately on generation,
+        # with NO check that the market ever actually traded there — unlike
+        # walkforward.py's validated is_fillable() (its FIX 1), which
+        # rejects a Limit entry outright if the generating bar's range
+        # never reached it. Worse, _check_signal_only_closes() then scanned
+        # for TP/SL starting from that same generation instant, so if price
+        # had already moved past the (unfilled) entry AND the TP by the time
+        # the next tick ran, a fabricated instant "TP hit" was recorded.
+        # order_type/filled_at let a Limit signal be logged immediately
+        # (visible on the Signals page, per the original "log everything"
+        # design) but held at status='pending_fill' — excluded from P&L
+        # math — until price is actually observed to have reached
+        # entry_price; only from that real fill moment does the TP/SL scan
+        # window start. A Market order has order_type='Market' and is
+        # filled immediately (filled_at=opened_at), exactly matching prior
+        # behavior for that case.
+        cur.execute("ALTER TABLE pyquant_signals ADD COLUMN IF NOT EXISTS order_type TEXT")
+        cur.execute("ALTER TABLE pyquant_signals ADD COLUMN IF NOT EXISTS filled_at TIMESTAMPTZ")
 
         # 2026-10-28 — per-trade backtest data, the prerequisite PLAN.md's
         # 2026-10-27 Decisions entry named for a real Backtest-vs-Live
@@ -475,6 +499,9 @@ def _sqlite_conn():
             "ALTER TABLE pyquant_runs ADD COLUMN error TEXT",
             "ALTER TABLE pyquant_signals ADD COLUMN realized_pnl_pct REAL",
             "ALTER TABLE pyquant_signals ADD COLUMN is_ghosted INTEGER NOT NULL DEFAULT 0",
+            # 2026-12-05 — see the matching Postgres ALTER's comment above.
+            "ALTER TABLE pyquant_signals ADD COLUMN order_type TEXT",
+            "ALTER TABLE pyquant_signals ADD COLUMN filled_at TEXT",
         ):
             try:
                 conn.execute(_ddl)
@@ -702,6 +729,7 @@ def log_signal(
     entry_capital: Optional[float] = None,
     expected_max_loss: Optional[float] = None,
     mode: str = "live",
+    order_type: Optional[str] = None,
 ) -> Optional[int]:
     """Records a newly-opened signal/position. Returns its row id, or None on error.
 
@@ -716,8 +744,22 @@ def log_signal(
     trade-count math. This check is a deliberate alternative to blocking
     generation outright: it's driven by this state store's own view of
     what's open (reliable regardless of exchange connectivity) rather
-    than a live Binance position lookup."""
+    than a live Binance position lookup.
+
+    `order_type` (2026-12-05, Limit-fill validation — see the ALTER
+    TABLE comment above for the full incident): a "Limit" order hasn't
+    actually traded yet by construction (generate_signal() only sets
+    order_type='Limit' when the current price hasn't reached the
+    predicted entry level) — so it's inserted at status='pending_fill'
+    with filled_at=NULL rather than 'open', and is excluded from
+    has_open_signal()'s ghosting check and compute_live_performance()'s
+    P&L math until a later tick confirms the market actually reached
+    entry_price (see mark_signal_filled()). Anything else (None,
+    "Market") is filled immediately exactly as before — zero behavior
+    change for that case."""
     now = datetime.now(timezone.utc).isoformat()
+    is_pending = (order_type == "Limit")
+    initial_status = "pending_fill" if is_pending else "open"
     try:
         is_ghosted = has_open_signal(symbol)
         if _using_postgres():
@@ -725,24 +767,81 @@ def log_signal(
                 cur.execute(
                     "INSERT INTO pyquant_signals "
                     "(symbol, side, entry_price, sl_price, tp_price, qty, entry_capital, "
-                    " expected_max_loss, mode, status, opened_at, is_ghosted) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',now(),%s) RETURNING id",
+                    " expected_max_loss, mode, status, opened_at, is_ghosted, order_type, filled_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,now(),%s,%s,%s) RETURNING id",
                     (symbol, side, entry_price, sl_price, tp_price, qty, entry_capital,
-                     expected_max_loss, mode, is_ghosted),
+                     expected_max_loss, mode, initial_status, is_ghosted, order_type,
+                     None if is_pending else datetime.now(timezone.utc)),
                 )
                 return cur.fetchone()[0]
         with _lock, _sqlite_conn() as conn:
             cur = conn.execute(
                 "INSERT INTO pyquant_signals "
                 "(symbol, side, entry_price, sl_price, tp_price, qty, entry_capital, "
-                " expected_max_loss, mode, status, opened_at, is_ghosted) "
-                "VALUES (?,?,?,?,?,?,?,?,?,'open',?,?)",
+                " expected_max_loss, mode, status, opened_at, is_ghosted, order_type, filled_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (symbol, side, entry_price, sl_price, tp_price, qty, entry_capital,
-                 expected_max_loss, mode, now, is_ghosted),
+                 expected_max_loss, mode, initial_status, now, is_ghosted, order_type,
+                 None if is_pending else now),
             )
             return cur.lastrowid
     except Exception:
         return None
+
+
+def mark_signal_filled(signal_id: int, filled_at_iso: Optional[str] = None) -> None:
+    """2026-12-05 — transitions a status='pending_fill' row to 'open' once
+    a later tick confirms price actually reached entry_price (see
+    log_signal()'s order_type docstring). `filled_at` is set to the
+    detection moment (now, if not given) — _check_signal_only_closes()'s
+    TP/SL scan window starts there, never at the original opened_at, so
+    price action from before the real fill can never be credited toward
+    a close. Best-effort like every other write here."""
+    ts = filled_at_iso or datetime.now(timezone.utc).isoformat()
+    try:
+        if _using_postgres():
+            with _pg_conn().cursor() as cur:
+                cur.execute(
+                    "UPDATE pyquant_signals SET status='open', filled_at=%s WHERE id=%s AND status='pending_fill'",
+                    (ts, signal_id),
+                )
+            return
+        with _lock, _sqlite_conn() as conn:
+            conn.execute(
+                "UPDATE pyquant_signals SET status='open', filled_at=? WHERE id=? AND status='pending_fill'",
+                (ts, signal_id),
+            )
+    except Exception:
+        pass
+
+
+def expire_unfilled_signal(signal_id: int) -> None:
+    """2026-12-05 — a pending_fill row whose entry price was never reached
+    within a reasonable window (see pyq_p4.py's _check_pending_fills(),
+    24h) is closed out as 'expired_unfilled' rather than left open
+    forever — a real resting Limit order would eventually be cancelled
+    too. Excluded from every P&L aggregate by virtue of not matching
+    'closed_%' (see compute_live_performance()/compute_comparison_buckets()'s
+    status filters) — it never traded, so it isn't a win, a loss, or an
+    open position."""
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        if _using_postgres():
+            with _pg_conn().cursor() as cur:
+                cur.execute(
+                    "UPDATE pyquant_signals SET status='expired_unfilled', closed_at=now() "
+                    "WHERE id=%s AND status='pending_fill'",
+                    (signal_id,),
+                )
+            return
+        with _lock, _sqlite_conn() as conn:
+            conn.execute(
+                "UPDATE pyquant_signals SET status='expired_unfilled', closed_at=? "
+                "WHERE id=? AND status='pending_fill'",
+                (now, signal_id),
+            )
+    except Exception:
+        pass
 
 
 def has_open_signal(symbol: str) -> bool:
@@ -843,8 +942,9 @@ def list_signals(symbol: Optional[str] = None, status: Optional[str] = None, lim
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     cols = ["id", "symbol", "side", "entry_price", "sl_price", "tp_price", "qty",
             "entry_capital", "expected_max_loss", "mode", "status", "outcome_price",
-            "realized_pnl", "realized_pnl_pct", "opened_at", "closed_at", "is_ghosted"]
-    ts_cols = ("opened_at", "closed_at")
+            "realized_pnl", "realized_pnl_pct", "opened_at", "closed_at", "is_ghosted",
+            "order_type", "filled_at"]
+    ts_cols = ("opened_at", "closed_at", "filled_at")
     try:
         if _using_postgres():
             with _pg_conn().cursor() as cur:
@@ -871,8 +971,9 @@ def get_signal(signal_id: int) -> Optional[dict]:
     None if not found or on error."""
     cols = ["id", "symbol", "side", "entry_price", "sl_price", "tp_price", "qty",
             "entry_capital", "expected_max_loss", "mode", "status", "outcome_price",
-            "realized_pnl", "realized_pnl_pct", "opened_at", "closed_at", "is_ghosted"]
-    ts_cols = ("opened_at", "closed_at")
+            "realized_pnl", "realized_pnl_pct", "opened_at", "closed_at", "is_ghosted",
+            "order_type", "filled_at"]
+    ts_cols = ("opened_at", "closed_at", "filled_at")
     try:
         if _using_postgres():
             with _pg_conn().cursor() as cur:
@@ -1535,7 +1636,15 @@ def compute_live_performance(since: Optional[str] = None, limit: int = 500) -> d
     # at-risk capital and shouldn't move the average return. It's still
     # a real row (visible via list_signals() on the Signals page); only
     # the aggregate performance math skips it.
-    closed = [r for r in rows if r.get("status") not in (None, "open") and not r.get("is_ghosted")]
+    #
+    # 2026-12-05: matches real terminal outcomes only (status startswith
+    # "closed_") rather than "anything but None/open" — a 'pending_fill'
+    # (Limit order not yet confirmed filled) or 'expired_unfilled' (never
+    # filled, cancelled) row never actually traded, so including either
+    # here would inflate trade_count/dilute win_rate_pct with rows that
+    # have no real realized_pnl_pct behind them. See log_signal()'s
+    # order_type docstring for the incident this fixed.
+    closed = [r for r in rows if (r.get("status") or "").startswith("closed_") and not r.get("is_ghosted")]
     if since:
         try:
             since_dt = datetime.fromisoformat(since)
@@ -1684,8 +1793,10 @@ def compute_comparison_buckets(run_id: Optional[int] = None, since: Optional[str
         # Ghosted rows excluded here too — see compute_live_performance()'s
         # matching comment; a comparison against the backtest shouldn't be
         # skewed by overlapping-signal rows that never represented
-        # independent capital.
-        live_closed = [r for r in live_rows if r.get("status") not in (None, "open") and not r.get("is_ghosted")]
+        # independent capital. 2026-12-05: "closed_" prefix match, not
+        # "anything but open" — see compute_live_performance()'s matching
+        # comment (pending_fill/expired_unfilled never actually traded).
+        live_closed = [r for r in live_rows if (r.get("status") or "").startswith("closed_") and not r.get("is_ghosted")]
         if since:
             try:
                 since_dt = datetime.fromisoformat(since)

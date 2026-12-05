@@ -146,9 +146,11 @@ export default function Signals() {
           >
             <option value="">All statuses</option>
             <option value="open">Open</option>
+            <option value="pending_fill">Awaiting Fill (Limit)</option>
             <option value="closed_tp">Closed — TP</option>
             <option value="closed_sl">Closed — SL</option>
             <option value="closed_manual">Closed — Manual</option>
+            <option value="expired_unfilled">Expired (Unfilled)</option>
           </select>
         </div>
       </div>

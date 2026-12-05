@@ -1847,6 +1847,128 @@ here before moving on, even if you also wrote it up elsewhere.
 
 ## Done (newest first)
 
+- **2026-12-05, second pass — Limit-order fill-validation bug: fabricated
+  "instant TP" closes on signals that likely never actually filled.**
+  Owner report, from the Telegram bot directly: a SELL Limit signal at
+  00:01, then a TP-hit close at 00:06 — five minutes apart. Confirmed
+  real and systemic, not a one-off:
+  - **Root cause, confirmed from live diagnostics on the exact reported
+    signals (#138 ETHUSDT, #139 BTCUSDT)**: at signal #138's generation
+    instant, the REAL market price was $1405.785, while the system
+    recorded `entry_price=1544.95` (= `sell_price`/`high_pred`, the
+    predicted Limit level — a ~9.9% gap from where price actually was)
+    and `tp_price=1467.70`, which was ALREADY BELOW the real market price
+    at that same instant. Signal #139 showed the identical pattern
+    (real price $45,940.29 vs. recorded entry $48,378.05, a ~5.3% gap,
+    with `tp_price` also already behind real price). In both cases the
+    Limit order could not possibly have filled in reality, and the
+    "TP" level had already been passed before the position was ever
+    opened — yet the system logged both as filled instantly and closed
+    both as TP wins within ~5 minutes (the +49.15%/+3.11% in the
+    Telegram report). Pulling the 20 most recent closed_tp rows
+    (`GET /api/signals?limit=200`) showed nearly ALL of them closing in
+    5-6 minutes — the minimum granularity the ~5-minute cron cadence
+    allows — strongly suggesting this affected the large majority of
+    recently "won" trades, not just the two reported ones.
+  - **Mechanism**: `simulate_signal_entry()` (pyq_p4.py) logged every
+    signal — Market or Limit — as `status='open'` (i.e. already filled)
+    at `entry_price` immediately on generation, with NO equivalent of
+    walkforward.py's validated `is_fillable()` (its own "FIX 1": a Limit
+    entry is only accepted if its price actually falls within the
+    generating bar's real [low, high] range). `_check_signal_only_closes()`
+    then scanned for TP/SL starting from that SAME generation instant
+    (`_fetch_bar_extremes_since(..., row.get("opened_at"), ...)`) — so if
+    price had already moved past the (never-actually-filled) entry level
+    AND the TP level by the time the next tick ran, a "TP hit" was
+    recorded using price history that had nothing to do with the
+    fictional trade ever existing.
+  - **Found during investigation**: a second, already-correctly-built
+    mechanism — `WatchdogTracker` (pyq_p4.py, `WATCHDOG_MODE=True`) —
+    already does real per-bar fill validation (PENDING → FILLED only
+    when a bar's range actually reaches the Limit price, SL-wins-ties on
+    simultaneous TP/SL within one bar) and is ALREADY RUNNING on every
+    tick (`watchdog.register_signal()`/`watchdog.process_minute_bar()`),
+    persisted restart-safely via the same kv store as everything else
+    (`pyq_p4_watchdog_trades`). But nothing — not `api/index.py`, not any
+    page, not the Telegram alerts — ever reads its state; it's a correct,
+    orphaned shadow system that's been computing honest numbers nobody
+    sees, while the broken `pyquant_signals`-based path (which everything
+    DOES read) kept fabricating wins. Not reused directly (its storage
+    model — one JSON blob, no real per-row id/API) doesn't fit
+    `pyquant_signals`/the Signals page/Dashboard aggregation without a
+    bigger rework; instead, the same correct PENDING→FILLED principle was
+    ported into the `pyquant_signals`-based path everything already reads.
+  - **Fix — `pyquant_signals` gained two nullable columns**, `order_type`
+    and `filled_at`. `log_signal()` now takes `order_type`: a `"Limit"`
+    signal is inserted at `status='pending_fill'` (visible on the Signals
+    page, excluded from every P&L aggregate) with `filled_at=NULL`;
+    anything else (`None`/`"Market"`) is filled immediately exactly as
+    before (`filled_at=opened_at`) — zero behavior change for Market
+    orders. New `mark_signal_filled()`/`expire_unfilled_signal()`.
+  - **New `_check_pending_fills()`** (pyq_p4.py), run every tick
+    immediately BEFORE `_check_signal_only_closes()`: for each
+    `pending_fill` row, checks whether price has been observed (since
+    generation) to have actually reached `entry_price`; if so,
+    transitions to `open` via `mark_signal_filled()`, which stamps
+    `filled_at` at the DETECTION moment. A row still unfilled after 24h
+    (`_PENDING_FILL_TIMEOUT`, generous vs. the hourly cadence/daily
+    retrain) is closed out as `expired_unfilled` instead of lingering
+    forever — a real resting Limit order would eventually be cancelled
+    too.
+  - **`_check_signal_only_closes()` now scans for TP/SL starting from
+    `filled_at`, never `opened_at`** (falls back to `opened_at` only for
+    pre-2026-12-05 rows that predate the column, which were always
+    Market fills anyway) — this is the actual fix: price action from
+    before the real fill can no longer be credited toward a close.
+  - **P&L aggregation hardened against the new states**: both
+    `compute_live_performance()`/`compute_comparison_buckets()`
+    (pyquant_state.py) and `api/index.py`'s Dashboard "recent closed"
+    lists previously treated "anything but `None`/`open`" as closed —
+    which would have silently counted `pending_fill`/`expired_unfilled`
+    rows as closed trades (diluting win_rate_pct's denominator with
+    rows that never traded). Changed to an explicit `status.startswith
+    ("closed_")` match everywhere, which is also now future-proof against
+    any further status additions.
+  - **Telegram/UI**: the entry alert now says "Limit order placed
+    (awaiting fill)" rather than implying an immediate fill, with a
+    separate "✅ ... filled @ ..." alert once `_check_pending_fills()`
+    confirms it, and an "⌛ ... expired unfilled" alert on timeout.
+    Signals page: new "Awaiting Fill (Limit)"/"Expired (Unfilled)" filter
+    options and status-pill styling (`lib/api.js`'s `statusLabel()`,
+    `styles/globals.css`).
+  - **Important caveat for reading ANY historical data before this
+    fix**: every "simulated" signal logged before this change (i.e. the
+    entire trade history analyzed in this file's earlier Dec 3/5
+    entries, including the SL-cap Drawdown-at-entry percentiles) went
+    through the broken path — some unknown fraction of those closed_tp
+    rows (very plausibly a large one, given how many closed in 5-6
+    minutes) may be equally fabricated. That data was the best available
+    at the time and the SL-cap analysis/recommendation itself isn't
+    invalidated by this (it used SL-distance-at-entry, a function of the
+    recorded entry/sl prices rather than of whether the fill was real),
+    but win-rate/trade-frequency conclusions drawn from the broader
+    history should be treated with real suspicion until re-evaluated
+    against post-fix data.
+  - **Separate, NOT fixed in this pass — flagged for a future decision**:
+    `_check_signal_only_closes()`'s same-bar TP/SL tie-break checks TP
+    first, SL second (`if high_since >= tp: ... elif low_since <= sl:
+    ...`), the OPPOSITE of walkforward.py's validated pessimistic
+    convention ("SL checked first" when both are hit within one bar).
+    Out of scope for this fix (not what was reported) but worth aligning
+    deliberately in a future pass since it also biases the live win rate
+    optimistic versus the validated reference.
+  - **Not yet done**: `WatchdogTracker`'s own tracked trades
+    (`pyq_p4_watchdog_trades`) are still never surfaced anywhere — either
+    wire a read-only view of it into the UI for cross-checking, or retire
+    it now that the real path has the same fill-validation property, to
+    avoid two parallel "is this filled yet" implementations drifting
+    apart again.
+  - Verified: `python3 -m py_compile` on all six touched Python files; a
+    standalone SQLite smoke test exercising the full
+    pending_fill→open→closed and pending_fill→expired_unfilled
+    transitions plus `compute_live_performance()` correctly excluding
+    both non-terminal states; `npm run build` clean (all 8 pages).
+
 - **2026-12-05 — Reverted the 2026-12-03 forced SL cap to an opt-in,
   manually-configurable Settings control; new data-driven cap
   recommendation.** Owner follow-up after reviewing the new Drawdown
